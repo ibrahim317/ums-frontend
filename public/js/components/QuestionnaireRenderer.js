@@ -925,3 +925,53 @@ export const renderPaymentBlock = (containerId, paymentUrl = 'https://ums.asu.ed
         });
     }
 };
+
+/**
+ * Renders the forced-password-reset block banner inside a grades/GPA/predictor container,
+ * preserving any cached data below and giving the user a button to open the reset modal.
+ */
+export const renderPasswordResetBlock = (containerId, options = {}) => {
+    const { onOpenReset, hasCachedData = false } = options;
+    const container = getBlockHost(containerId, hasCachedData);
+    if (!container) return;
+
+    container.innerHTML = '';
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'questionnaire-block-wrapper';
+
+    const banner = document.createElement('div');
+    banner.className = 'questionnaire-alert-card';
+    banner.innerHTML = `
+        <div class="questionnaire-alert-header">
+            <div class="questionnaire-alert-icon">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                </svg>
+            </div>
+            <div class="questionnaire-alert-text">
+                <h3>${hasCachedData ? 'تحديث البيانات متوقف (موقع UMS يطلب تغيير كلمة المرور)' : 'موقع UMS الرسمي يفرض إعادة تعيين كلمة المرور'}</h3>
+                <p>${hasCachedData
+                    ? 'يتم عرض آخر بيانات محفوظة لديك بالأسفل. نظام الجامعة الرسمي (UMS) — وليس هذا التطبيق — هو من يفرض تغيير كلمة مرور حسابك حالياً قبل السماح بتحديث الدرجات. يمكنك تغييرها من هنا، وتأكد من حفظ كلمة المرور الجديدة لاستخدامها على موقع UMS الرسمي.'
+                    : 'نظام الجامعة الرسمي (UMS) — وليس هذا التطبيق — هو من يفرض حالياً تغيير كلمة مرور حسابك قبل إظهار الدرجات والسجل الأكاديمي. يمكنك تغييرها مباشرة من هنا، وتأكد من حفظ كلمة المرور الجديدة لديك لاستخدامها على موقع UMS الرسمي.'}</p>
+            </div>
+        </div>
+        <div class="questionnaire-alert-actions" style="gap: 10px; flex-wrap: wrap;">
+            <button type="button" class="primary-btn sm-btn" id="${containerId}-open-pw-reset-btn" style="width: auto; padding: 10px 18px;">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
+                </svg>
+                <span>إعادة تعيين كلمة المرور الآن</span>
+            </button>
+        </div>
+    `;
+
+    wrapper.appendChild(banner);
+    container.appendChild(wrapper);
+
+    const openBtn = document.getElementById(`${containerId}-open-pw-reset-btn`);
+    if (openBtn && typeof onOpenReset === 'function') {
+        openBtn.addEventListener('click', () => onOpenReset());
+    }
+};

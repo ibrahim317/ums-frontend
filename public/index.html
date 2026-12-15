@@ -354,14 +354,31 @@
                         </div>
 
                         <div class="release-notes-timeline">
+                            <!-- v1.2.8 -->
+                            <div class="term-section release-note-card">
+                                <div class="term-header release-note-header">
+                                    <div class="release-note-title-wrap">
+                                        <span class="term-badge release-version-badge current-version">v1.2.8</span>
+                                        <h2>دعم إعادة تعيين كلمة المرور الإجبارية في نظام UMS</h2>
+                                    </div>
+                                    <span class="release-status-tag">الإصدار الحالي</span>
+                                </div>
+                                <div class="release-note-body">
+                                    <ul class="release-note-list">
+                                        <li>اكتشاف طلب إعادة تعيين كلمة المرور الإجباري من نظام UMS تلقائياً سواء عند تسجيل الدخول أو أثناء تصفح الحساب، مع إمكانية تعيين كلمة مرور جديدة مباشرة من داخل التطبيق دون الحاجة لفتح الموقع الرسمي.</li>
+                                        <li>التحقق الفوري من شروط كلمة المرور المطلوبة في نظام UMS، ومنع إعادة استخدام كلمة المرور القديمة مع عرض رسائل الخطأ الرسمية من النظام بوضوح.</li>
+                                        <li>تحديث كلمة المرور الجديدة تلقائياً في الحسابات المحفوظة مع الحفاظ على درجاتك المخزنة مسبقاً لحين إتمام التغيير.</li>
+                                    </ul>
+                                </div>
+                            </div>
+
                             <!-- v1.2.7 -->
                             <div class="term-section release-note-card">
                                 <div class="term-header release-note-header">
                                     <div class="release-note-title-wrap">
-                                        <span class="term-badge release-version-badge current-version">v1.2.7</span>
+                                        <span class="term-badge release-version-badge">v1.2.7</span>
                                         <h2>إصلاح عرض تفاصيل أعمال السنة داخل البحث عن المواد</h2>
                                     </div>
-                                    <span class="release-status-tag">الإصدار الحالي</span>
                                 </div>
                                 <div class="release-note-body">
                                     <ul class="release-note-list">
@@ -603,6 +620,103 @@
                 <button id="update-download-btn" class="primary-btn" style="margin: 0;">تحميل</button>
                 <button id="update-close-btn" class="secondary-btn" style="margin: 0;">لاحقاً</button>
             </div>
+        </div>
+    </div>
+
+    <!-- Forced Password Reset Modal -->
+    <div id="password-reset-modal" class="modal-overlay password-reset-overlay hidden">
+        <div class="password-reset-card">
+            <div class="password-reset-header">
+                <div class="password-reset-icon">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                    </svg>
+                </div>
+                <h3>إعادة تعيين كلمة المرور (مطلوب من UMS)</h3>
+                <p>نظام الجامعة الرسمي (<strong>UMS</strong>) — وليس هذا التطبيق — هو من يفرض تغيير كلمة المرور حالياً قبل السماح بالوصول لبياناتك. نوفر لك تنفيذ ذلك من هنا بسهولة بدلاً من فتح الموقع الرسمي.</p>
+            </div>
+
+            <div class="password-reset-notice">
+                <div class="password-reset-notice-title">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                        <line x1="12" y1="9" x2="12" y2="13"></line>
+                        <line x1="12" y1="17" x2="12.01" y2="17"></line>
+                    </svg>
+                    <span>تنبيه مهم: احفظ كلمة المرور الجديدة لديك</span>
+                </div>
+                <p>سيتم تغيير كلمة المرور الفعلية لحسابك على موقع <strong>UMS</strong> الرسمي وتحديثها تلقائياً داخل التطبيق. يرجى الاحتفاظ بكلمة المرور الجديدة في مكان آمن حتى تتمكن من استخدامها عند الدخول لموقع UMS الرسمي في أي وقت.</p>
+            </div>
+
+            <div id="password-reset-account-info" class="password-reset-account-info hidden">
+                <div id="password-reset-student-name-row" class="password-reset-account-row hidden">
+                    <span class="account-info-label">اسم المستخدم:</span>
+                    <span id="password-reset-student-name" class="account-info-value"></span>
+                </div>
+                <div id="password-reset-email-row" class="password-reset-account-row hidden">
+                    <span class="account-info-label">البريد الإلكتروني:</span>
+                    <span id="password-reset-email" class="account-info-value" dir="ltr"></span>
+                </div>
+            </div>
+
+            <form id="password-reset-form" novalidate>
+                <div class="form-group">
+                    <label for="reset-new-password">كلمة المرور الجديدة</label>
+                    <div class="password-wrapper">
+                        <input type="password" id="reset-new-password" name="newPassword" autocomplete="new-password" required placeholder="أدخل كلمة المرور الجديدة">
+                        <button type="button" id="toggle-reset-new-password-btn" class="toggle-password-btn" title="عرض كلمة المرور">
+                            <svg class="eye-open" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                                <circle cx="12" cy="12" r="3"></circle>
+                            </svg>
+                            <svg class="eye-closed hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                                <line x1="1" y1="1" x2="23" y2="23"></line>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="reset-confirm-password">تأكيد كلمة المرور الجديدة</label>
+                    <div class="password-wrapper">
+                        <input type="password" id="reset-confirm-password" name="confirmPassword" autocomplete="new-password" required placeholder="أعد إدخال كلمة المرور الجديدة">
+                        <button type="button" id="toggle-reset-confirm-password-btn" class="toggle-password-btn" title="عرض كلمة المرور">
+                            <svg class="eye-open" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                                <circle cx="12" cy="12" r="3"></circle>
+                            </svg>
+                            <svg class="eye-closed hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                                <line x1="1" y1="1" x2="23" y2="23"></line>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+
+                <ul class="password-rules-list" aria-label="شروط كلمة المرور">
+                    <li id="pw-rule-length" class="password-rule rule-neutral">8 أحرف على الأقل</li>
+                    <li id="pw-rule-lower" class="password-rule rule-neutral">حرف إنجليزي صغير (a-z)</li>
+                    <li id="pw-rule-upper" class="password-rule rule-neutral">حرف إنجليزي كبير (A-Z)</li>
+                    <li id="pw-rule-digit" class="password-rule rule-neutral">رقم واحد على الأقل (0-9)</li>
+                    <li id="pw-rule-special" class="password-rule rule-neutral">رمز مميز من: <span dir="ltr">@ $ # ! % * ? &amp;</span></li>
+                    <li id="pw-rule-allowed" class="password-rule rule-neutral">أحرف إنجليزية وأرقام والرموز المسموحة فقط</li>
+                    <li id="pw-rule-not-old" class="password-rule rule-neutral">مختلفة عن كلمة المرور القديمة</li>
+                    <li id="pw-rule-match" class="password-rule rule-neutral">تطابق تأكيد كلمة المرور</li>
+                </ul>
+
+                <div id="password-reset-error" class="login-error hidden"></div>
+                <div id="password-reset-success" class="password-reset-success hidden"></div>
+
+                <div class="confirm-actions password-reset-actions">
+                    <button type="submit" id="password-reset-submit-btn" class="primary-btn">
+                        <span class="btn-text">تعديل كلمة المرور</span>
+                        <div class="btn-loader hidden"></div>
+                    </button>
+                    <button type="button" id="password-reset-cancel-btn" class="secondary-btn">رجوع</button>
+                </div>
+            </form>
         </div>
     </div>
 

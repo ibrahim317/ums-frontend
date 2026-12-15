@@ -1,5 +1,20 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
+const {
+    isPasswordResetHtml,
+    parsePasswordResetPage,
+    mergeCookies,
+    PasswordResetRequiredError
+} = require('./umsClient');
+
+const assertNotPasswordReset = (response, cookies) => {
+    const html = typeof response?.data === 'string' ? response.data : '';
+    if (html && isPasswordResetHtml(html)) {
+        const merged = mergeCookies(cookies, response.headers?.['set-cookie']);
+        const resetInfo = parsePasswordResetPage(html);
+        throw new PasswordResetRequiredError(resetInfo, merged);
+    }
+};
 
 const hasQuestionnaireBlockLink = ($) => {
     let blocked = false;
@@ -77,6 +92,7 @@ const fetchQuestionnaires = async (cookies) => {
         }
     });
 
+    assertNotPasswordReset(response, cookies);
     return parseQuestionnairesHtml(response.data);
 };
 
@@ -356,6 +372,7 @@ const fetchQuestionnaireForm = async (cookies, urlOrId) => {
         }
     });
 
+    assertNotPasswordReset(response, cookies);
     const form = parseQuestionnaireFormHtml(response.data, fallbackId);
 
     if (Array.isArray(form.taAssignIds) && form.taAssignIds.length > 0) {
@@ -427,6 +444,7 @@ const fetchAcademicYears = async (cookies) => {
         }
     });
 
+    assertNotPasswordReset(response, cookies);
     return response.data; // Expected: [{Disabled: false, Text: "2025-2026", Value: "124"}, ...]
 };
 
@@ -458,6 +476,7 @@ const fetchYearWorkGrades = async (cookies, yearId) => {
         });
     }
 
+    assertNotPasswordReset(response, cookies);
     const $ = cheerio.load(response.data);
     const parsedData = { terms: [] };
 
@@ -519,6 +538,7 @@ const fetchGPA = async (cookies) => {
         }
     });
 
+    assertNotPasswordReset(response, cookies);
     const $ = cheerio.load(response.data);
     const parsedData = { years: [] };
 
@@ -665,6 +685,7 @@ const fetchCurrentCourses = async (cookies) => {
         }
     });
 
+    assertNotPasswordReset(response, cookies);
     const $ = cheerio.load(response.data);
     const courses = [];
 
@@ -690,6 +711,7 @@ const fetchMyAccountInfo = async (cookies) => {
         }
     });
 
+    assertNotPasswordReset(response, cookies);
     const $ = cheerio.load(response.data);
     let highestLevel = null;
 

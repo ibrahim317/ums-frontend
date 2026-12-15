@@ -1,5 +1,19 @@
 import { HttpClient } from './HttpClient.js';
 
+const UMS_BASE_URL = 'https://ums.asu.edu.eg';
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0';
+export const UMS_PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$#!%*?&])[A-Za-z\d@$#!%*?&]{8,}$/;
+
+export class PasswordResetRequiredError extends Error {
+    constructor(resetInfo = {}, cookies = '') {
+        super('يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.');
+        this.name = 'PasswordResetRequiredError';
+        this.code = 'PASSWORD_RESET_REQUIRED';
+        this.resetInfo = resetInfo;
+        this.cookies = cookies;
+    }
+}
+
 /**
  * UmsService acts as the core application service, coordinating data flow
  * between the HTTP layer, the Storage/Cache layer, and the HTML Parser layer.
@@ -18,14 +32,106 @@ export class UmsService {
         this.getCulture = getCulture;
         this.activeCookies = null;
         this.activeCookiesTime = null;
+        this.pendingPasswordReset = null;
     }
 
     /** Appends Culture cookie to an existing cookie string */
-    _withCulture(cookies) {
-        const culture = this.getCulture();
+    _withCulture(cookies, forcedCulture = null) {
+        const culture = forcedCulture || this.getCulture();
         // Remove any existing Culture cookie to avoid duplicates
-        const cleaned = cookies.split(/;\s*/).filter(c => !c.trim().startsWith('Culture=')).join('; ');
-        return `${cleaned}; Culture=${culture}`;
+        const cleaned = (cookies || '').split(/;\s*/).filter(c => c && !c.trim().toLowerCase().startsWith('culture=')).join('; ');
+        return cleaned ? `${cleaned}; Culture=${culture}` : `Culture=${culture}`;
+    }
+
+    _isPasswordResetUrl(location) {
+        if (!location || typeof location !== 'string') return false;
+        return /\/App\/SetPassword(\/|\?|$)/i.test(location.trim());
+    }
+
+    _resolveUmsUrl(location) {
+        if (!location) return `${UMS_BASE_URL}/`;
+        if (/^https?:\/\//i.test(location)) return location;
+        return `${UMS_BASE_URL}${location.startsWith('/') ? location : `/${location}`}`;
+    }
+
+    _toPublicResetInfo(username, resetInfo = {}) {
+        return {
+            username: username || '',
+            email: resetInfo.email || '',
+            studentName: resetInfo.studentName || '',
+            error: resetInfo.error || '',
+            passwordPattern: resetInfo.passwordPattern || UMS_PASSWORD_REGEX.source
+        };
+    }
+
+    _storePendingReset(username, currentPassword, cookies, resetInfo) {
+        this.pendingPasswordReset = {
+            username,
+            currentPassword: currentPassword || null,
+            cookies: cookies || '',
+            resetInfo: resetInfo || {}
+        };
+        return this._toPublicResetInfo(username, resetInfo);
+    }
+
+    _validateNewPassword(newPassword, confirmPassword, oldPassword = null) {
+        if (!newPassword || typeof newPassword !== 'string') {
+            return 'يجب إدخال كلمة المرور الجديدة.';
+        }
+        if (!confirmPassword || typeof confirmPassword !== 'string') {
+            return 'يجب تأكيد كلمة المرور الجديدة.';
+        }
+        if (newPassword !== confirmPassword) {
+            return 'تأكيد كلمة المرور غير مطابق لكلمة المرور الجديدة.';
+        }
+        if (oldPassword && newPassword === oldPassword) {
+            return 'لا يمكن استخدام كلمة المرور القديمة، يرجى إدخال كلمة مرور جديدة مختلفة.';
+        }
+        if (newPassword.length < 8) {
+            return 'يجب أن تكون كلمة المرور 8 أحرف على الأقل.';
+        }
+        if (!/^[A-Za-z\d@$#!%*?&]+$/.test(newPassword)) {
+            return 'يجب أن تحتوي كلمة المرور على أحرف إنجليزية وأرقام والرموز المسموحة فقط (@ $ # ! % * ? &).';
+        }
+        if (!UMS_PASSWORD_REGEX.test(newPassword)) {
+            return 'يجب أن تحتوي كلمة المرور على 8 أحرف على الأقل تشمل حرفاً صغيراً، وحرفاً كبيراً، ورقماً، ورمزاً مميزاً مثل @ $ # ! % * ? &.';
+        }
+        return null;
+    }
+
+    _getHeaderString(headers, name) {
+        const val = HttpClient.getHeaderValue(headers, name);
+        if (Array.isArray(val)) return String(val[0] || '');
+        return val != null ? String(val) : '';
+    }
+
+    async _fetchPasswordResetPage(cookies, targetUrl = `${UMS_BASE_URL}/App/SetPassword`) {
+        const resolvedUrl = this._resolveUmsUrl(targetUrl || '/App/SetPassword');
+        const response = await this.http.request({
+            url: resolvedUrl,
+            method: 'GET',
+            headers: {
+                'User-Agent': USER_AGENT,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Cookie': this._withCulture(cookies, 'ar')
+            }
+        });
+        const setCookie = HttpClient.extractCookies(HttpClient.getHeaderValue(response.headers, 'set-cookie'));
+        const mergedCookies = HttpClient.mergeCookies(cookies, setCookie);
+        const htmlText = await response.text();
+        const resetInfo = this.parser.parsePasswordResetPage(htmlText);
+        return { cookies: mergedCookies, resetInfo };
+    }
+
+    _assertNotPasswordResetHtml(htmlText, responseHeaders, baseCookies) {
+        if (htmlText && this.parser.isPasswordResetHtml(htmlText)) {
+            const setCookie = HttpClient.extractCookies(HttpClient.getHeaderValue(responseHeaders, 'set-cookie'));
+            const mergedCookies = HttpClient.mergeCookies(baseCookies, setCookie);
+            const resetInfo = this.parser.parsePasswordResetPage(htmlText);
+            const creds = this.storage.getJson('ums_credentials') || {};
+            const publicInfo = this._storePendingReset(creds.username || '', creds.password || null, mergedCookies, resetInfo);
+            throw new PasswordResetRequiredError(publicInfo, mergedCookies);
+        }
     }
 
     /** Returns a lang-suffixed cache key; migrates old (no-suffix) keys as Arabic */
@@ -92,14 +198,75 @@ export class UmsService {
             disableRedirects: true
         });
 
-        if (postResponse.status !== 302 && postResponse.status !== 301) {
+        if (postResponse.status !== 302 && postResponse.status !== 301 && postResponse.status !== 303) {
             throw new Error('Invalid credentials or UMS system is down.');
         }
 
         const postCookies = HttpClient.extractCookies(HttpClient.getHeaderValue(postResponse.headers, 'set-cookie'));
-        const combinedCookies = HttpClient.mergeCookies(initialCookies, postCookies);
+        let combinedCookies = HttpClient.mergeCookies(initialCookies, postCookies);
+        const redirectLocation = this._getHeaderString(postResponse.headers, 'location');
+
+        // Detect forced password reset directly from redirect Location
+        if (this._isPasswordResetUrl(redirectLocation)) {
+            const { cookies: resetCookies, resetInfo } = await this._fetchPasswordResetPage(combinedCookies, redirectLocation);
+            const publicInfo = this._storePendingReset(username, password, resetCookies, resetInfo);
+            return {
+                success: false,
+                passwordResetRequired: true,
+                resetInfo: publicInfo,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            };
+        }
+
+        // Probe redirect target once (without following further redirects) in case MyAccount redirects to /App/SetPassword
+        if (redirectLocation) {
+            try {
+                const probeRes = await this.http.request({
+                    url: this._resolveUmsUrl(redirectLocation),
+                    method: 'GET',
+                    headers: {
+                        'User-Agent': USER_AGENT,
+                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                        'Referer': loginUrl,
+                        'Cookie': this._withCulture(combinedCookies, 'ar')
+                    },
+                    disableRedirects: true
+                });
+                const probeSetCookie = HttpClient.extractCookies(HttpClient.getHeaderValue(probeRes.headers, 'set-cookie'));
+                combinedCookies = HttpClient.mergeCookies(combinedCookies, probeSetCookie);
+                const probeLocation = this._getHeaderString(probeRes.headers, 'location');
+
+                if ((probeRes.status === 301 || probeRes.status === 302 || probeRes.status === 303) && this._isPasswordResetUrl(probeLocation)) {
+                    const { cookies: resetCookies, resetInfo } = await this._fetchPasswordResetPage(combinedCookies, probeLocation);
+                    const publicInfo = this._storePendingReset(username, password, resetCookies, resetInfo);
+                    return {
+                        success: false,
+                        passwordResetRequired: true,
+                        resetInfo: publicInfo,
+                        error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+                    };
+                }
+
+                if (probeRes.status === 200) {
+                    const probeHtml = await probeRes.text();
+                    if (this.parser.isPasswordResetHtml(probeHtml)) {
+                        const resetInfo = this.parser.parsePasswordResetPage(probeHtml);
+                        const publicInfo = this._storePendingReset(username, password, combinedCookies, resetInfo);
+                        return {
+                            success: false,
+                            passwordResetRequired: true,
+                            resetInfo: publicInfo,
+                            error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+                        };
+                    }
+                }
+            } catch (probeErr) {
+                // Ignore transient probe errors
+            }
+        }
 
         // Store credentials & token locally
+        this.pendingPasswordReset = null;
         this.storage.setJson('ums_credentials', { username, password });
         this.storage.setItem('ums_token', 'local_session');
         
@@ -187,12 +354,284 @@ export class UmsService {
             disableRedirects: true
         });
 
-        if (postResponse.status !== 302 && postResponse.status !== 301) {
+        if (postResponse.status !== 302 && postResponse.status !== 301 && postResponse.status !== 303) {
             throw new Error('Verification failed. Credentials might have changed.');
         }
 
         const postCookies = HttpClient.extractCookies(HttpClient.getHeaderValue(postResponse.headers, 'set-cookie'));
-        return HttpClient.mergeCookies(initialCookies, postCookies);
+        let combinedCookies = HttpClient.mergeCookies(initialCookies, postCookies);
+        const redirectLocation = this._getHeaderString(postResponse.headers, 'location');
+
+        if (this._isPasswordResetUrl(redirectLocation)) {
+            const { cookies: resetCookies, resetInfo } = await this._fetchPasswordResetPage(combinedCookies, redirectLocation);
+            const publicInfo = this._storePendingReset(username, password, resetCookies, resetInfo);
+            throw new PasswordResetRequiredError(publicInfo, resetCookies);
+        }
+
+        if (redirectLocation) {
+            try {
+                const probeRes = await this.http.request({
+                    url: this._resolveUmsUrl(redirectLocation),
+                    method: 'GET',
+                    headers: {
+                        'User-Agent': USER_AGENT,
+                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                        'Referer': loginUrl,
+                        'Cookie': this._withCulture(combinedCookies, 'ar')
+                    },
+                    disableRedirects: true
+                });
+                const probeSetCookie = HttpClient.extractCookies(HttpClient.getHeaderValue(probeRes.headers, 'set-cookie'));
+                combinedCookies = HttpClient.mergeCookies(combinedCookies, probeSetCookie);
+                const probeLocation = this._getHeaderString(probeRes.headers, 'location');
+
+                if ((probeRes.status === 301 || probeRes.status === 302 || probeRes.status === 303) && this._isPasswordResetUrl(probeLocation)) {
+                    const { cookies: resetCookies, resetInfo } = await this._fetchPasswordResetPage(combinedCookies, probeLocation);
+                    const publicInfo = this._storePendingReset(username, password, resetCookies, resetInfo);
+                    throw new PasswordResetRequiredError(publicInfo, resetCookies);
+                }
+
+                if (probeRes.status === 200) {
+                    const probeHtml = await probeRes.text();
+                    if (this.parser.isPasswordResetHtml(probeHtml)) {
+                        const resetInfo = this.parser.parsePasswordResetPage(probeHtml);
+                        const publicInfo = this._storePendingReset(username, password, combinedCookies, resetInfo);
+                        throw new PasswordResetRequiredError(publicInfo, combinedCookies);
+                    }
+                }
+            } catch (probeErr) {
+                if (probeErr.code === 'PASSWORD_RESET_REQUIRED') throw probeErr;
+            }
+        }
+
+        return combinedCookies;
+    }
+
+    /**
+     * Submits the UMS forced password reset form (/App/SetPassword) and updates local credentials.
+     */
+    async submitPasswordReset({ newPassword, confirmPassword }) {
+        let session = this.pendingPasswordReset;
+
+        if (!session) {
+            const creds = this.storage.getJson('ums_credentials');
+            if (!creds || !creds.username || !creds.password) {
+                return {
+                    success: false,
+                    error: 'انتهت جلسة إعادة تعيين كلمة المرور. يرجى تسجيل الدخول مرة أخرى.'
+                };
+            }
+            const loginRes = await this.login(creds.username, creds.password);
+            if (loginRes.success) {
+                return {
+                    success: false,
+                    error: 'لا يطلب نظام UMS إعادة تعيين كلمة المرور حالياً لهذا الحساب.'
+                };
+            }
+            session = this.pendingPasswordReset;
+        }
+
+        if (!session) {
+            return {
+                success: false,
+                error: 'انتهت جلسة إعادة تعيين كلمة المرور. يرجى تسجيل الدخول مرة أخرى.'
+            };
+        }
+
+        const validationError = this._validateNewPassword(newPassword, confirmPassword, session.currentPassword);
+        if (validationError) {
+            return {
+                success: false,
+                error: validationError,
+                resetInfo: this._toPublicResetInfo(session.username, session.resetInfo)
+            };
+        }
+
+        let activeCookies = session.cookies || '';
+        let activeToken = session.resetInfo?.requestVerificationToken || '';
+        let activeEmail = session.resetInfo?.email || '';
+
+        if (!activeToken || !activeEmail) {
+            const fetched = await this._fetchPasswordResetPage(activeCookies);
+            activeCookies = fetched.cookies;
+            activeToken = fetched.resetInfo.requestVerificationToken;
+            activeEmail = fetched.resetInfo.email;
+            session.cookies = activeCookies;
+            session.resetInfo = { ...session.resetInfo, ...fetched.resetInfo };
+        }
+
+        const doPost = async (postCookies, token, targetEmail) => {
+            const params = new URLSearchParams();
+            params.append('__RequestVerificationToken', token || '');
+            params.append('Email', targetEmail || '');
+            params.append('NewPassword', newPassword);
+            params.append('ConfirmPassword', confirmPassword);
+
+            return this.http.request({
+                url: `${UMS_BASE_URL}/App/SetPassword`,
+                method: 'POST',
+                headers: {
+                    'User-Agent': USER_AGENT,
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'Origin': UMS_BASE_URL,
+                    'Referer': `${UMS_BASE_URL}/App/SetPassword`,
+                    'Cookie': this._withCulture(postCookies, 'ar')
+                },
+                data: params.toString(),
+                disableRedirects: true
+            });
+        };
+
+        let postResponse = await doPost(activeCookies, activeToken, activeEmail);
+
+        // Retry once with fresh anti-forgery token on 400/500
+        if (postResponse.status === 400 || postResponse.status === 500) {
+            const refreshed = await this._fetchPasswordResetPage(activeCookies);
+            activeCookies = refreshed.cookies;
+            activeToken = refreshed.resetInfo.requestVerificationToken;
+            activeEmail = refreshed.resetInfo.email || activeEmail;
+            postResponse = await doPost(activeCookies, activeToken, activeEmail);
+        }
+
+        const postSetCookie = HttpClient.extractCookies(HttpClient.getHeaderValue(postResponse.headers, 'set-cookie'));
+        activeCookies = HttpClient.mergeCookies(activeCookies, postSetCookie);
+
+        const verifyNewLogin = async (redirectLocation = '') => {
+            try {
+                const verifyRes = await this.login(session.username, newPassword);
+                if (verifyRes.success) {
+                    return {
+                        success: true,
+                        token: verifyRes.token,
+                        username: session.username
+                    };
+                }
+                if (verifyRes.passwordResetRequired) {
+                    return {
+                        success: false,
+                        error: verifyRes.resetInfo?.error || 'لم يكتمل تغيير كلمة المرور في نظام UMS. يرجى المحاولة بكلمة مرور جديدة مختلفة.',
+                        resetInfo: verifyRes.resetInfo
+                    };
+                }
+            } catch (e) {
+                // New password was not accepted — check redirect location for TempData error and refresh SetPassword session
+            }
+
+            let serverError = '';
+            if (redirectLocation) {
+                try {
+                    const followRes = await this.http.request({
+                        url: this._resolveUmsUrl(redirectLocation),
+                        method: 'GET',
+                        headers: {
+                            'User-Agent': USER_AGENT,
+                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                            'Cookie': this._withCulture(activeCookies, 'ar')
+                        }
+                    });
+                    const followHtml = await followRes.text();
+                    const msgs = this.parser.extractTempDataMessages(followHtml);
+                    if (msgs.error) serverError = msgs.error;
+                } catch (e) {}
+            }
+
+            if (session.currentPassword) {
+                try {
+                    await this.login(session.username, session.currentPassword);
+                } catch (e) {}
+            }
+
+            return {
+                success: false,
+                error: serverError || 'لم يتم قبول كلمة المرور الجديدة من نظام UMS. تأكد أنها مختلفة عن كلمة المرور القديمة وتستوفي الشروط.',
+                resetInfo: this._toPublicResetInfo(session.username, this.pendingPasswordReset?.resetInfo || session.resetInfo)
+            };
+        };
+
+        // Case 1: Redirect response
+        if (postResponse.status === 301 || postResponse.status === 302 || postResponse.status === 303) {
+            const location = this._getHeaderString(postResponse.headers, 'location');
+            if (this._isPasswordResetUrl(location)) {
+                const followRes = await this.http.request({
+                    url: this._resolveUmsUrl(location),
+                    method: 'GET',
+                    headers: {
+                        'User-Agent': USER_AGENT,
+                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                        'Referer': `${UMS_BASE_URL}/App/SetPassword`,
+                        'Cookie': this._withCulture(activeCookies, 'ar')
+                    }
+                });
+                const followSetCookie = HttpClient.extractCookies(HttpClient.getHeaderValue(followRes.headers, 'set-cookie'));
+                activeCookies = HttpClient.mergeCookies(activeCookies, followSetCookie);
+                const followHtml = await followRes.text();
+                const parsed = this.parser.parsePasswordResetPage(followHtml);
+                const publicInfo = this._storePendingReset(session.username, session.currentPassword, activeCookies, {
+                    ...session.resetInfo,
+                    ...parsed,
+                    email: parsed.email || session.resetInfo?.email || '',
+                    studentName: parsed.studentName || session.resetInfo?.studentName || ''
+                });
+                return {
+                    success: false,
+                    error: parsed.error || 'فشل تغيير كلمة المرور. تأكد أن كلمة المرور الجديدة مختلفة عن القديمة وتستوفي الشروط.',
+                    resetInfo: publicInfo
+                };
+            }
+
+            return verifyNewLogin(location);
+        }
+
+        // Case 2: 200 OK response
+        if (postResponse.status === 200) {
+            const html = await postResponse.text();
+            if (this.parser.isPasswordResetHtml(html)) {
+                const parsed = this.parser.parsePasswordResetPage(html);
+                const publicInfo = this._storePendingReset(session.username, session.currentPassword, activeCookies, {
+                    ...session.resetInfo,
+                    ...parsed,
+                    email: parsed.email || session.resetInfo?.email || '',
+                    studentName: parsed.studentName || session.resetInfo?.studentName || ''
+                });
+                return {
+                    success: false,
+                    error: parsed.error || 'فشل تغيير كلمة المرور. تأكد أن كلمة المرور الجديدة مختلفة عن القديمة وتستوفي جميع الشروط.',
+                    resetInfo: publicInfo
+                };
+            }
+
+            const tempMsgs = this.parser.extractTempDataMessages(html);
+            if (tempMsgs.error) {
+                const refreshed = await this._fetchPasswordResetPage(activeCookies).catch(() => null);
+                if (refreshed) {
+                    this._storePendingReset(session.username, session.currentPassword, refreshed.cookies, {
+                        ...session.resetInfo,
+                        ...refreshed.resetInfo
+                    });
+                }
+                return {
+                    success: false,
+                    error: tempMsgs.error,
+                    resetInfo: this._toPublicResetInfo(session.username, this.pendingPasswordReset?.resetInfo || session.resetInfo)
+                };
+            }
+
+            return verifyNewLogin();
+        }
+
+        const refreshed = await this._fetchPasswordResetPage(activeCookies).catch(() => null);
+        if (refreshed) {
+            this._storePendingReset(session.username, session.currentPassword, refreshed.cookies, {
+                ...session.resetInfo,
+                ...refreshed.resetInfo
+            });
+        }
+        return {
+            success: false,
+            error: 'تعذر تغيير كلمة المرور حالياً. يرجى المحاولة مرة أخرى.',
+            resetInfo: this._toPublicResetInfo(session.username, this.pendingPasswordReset?.resetInfo || session.resetInfo)
+        };
     }
 
     /**
@@ -219,7 +658,9 @@ export class UmsService {
             }
         });
 
-        const data = await response.json();
+        const rawText = await response.text();
+        this._assertNotPasswordResetHtml(rawText, response.headers, cookies);
+        const data = typeof response.data === 'object' && response.data !== null ? response.data : JSON.parse(rawText);
         this.storage.setCache(cacheKey, data);
         return { success: true, data, cached: false };
     }
@@ -271,6 +712,7 @@ export class UmsService {
             }
 
             const htmlText = await response.text();
+            this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
             const parsed = this.parser.parseYearWorkGrades(htmlText);
 
             if (parsed.blockedByQuestionnaires || parsed.blockedByPayment) {
@@ -295,6 +737,24 @@ export class UmsService {
             
             return { success: true, data: parsed, cached: false, updatedAt: new Date().toISOString() };
         } catch (error) {
+            if (error.code === 'PASSWORD_RESET_REQUIRED') {
+                const cached = this.storage.getJson(cacheKey);
+                if (cached && Array.isArray(cached.data?.terms) && cached.data.terms.length > 0) {
+                    return {
+                        success: true,
+                        data: {
+                            ...cached.data,
+                            passwordResetRequired: true,
+                            resetInfo: error.resetInfo
+                        },
+                        cached: true,
+                        updatedAt: cached.updatedAt,
+                        passwordResetRequired: true,
+                        resetInfo: error.resetInfo
+                    };
+                }
+                throw error;
+            }
             console.error('Error in UmsService.getYearWorkGrades:', error);
 
             // Attempt to serve expired cache from storage
@@ -339,6 +799,7 @@ export class UmsService {
             });
 
             const htmlText = await response.text();
+            this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
             const parsed = this.parser.parseGPA(htmlText);
 
             if (parsed.blockedByQuestionnaires || parsed.blockedByPayment) {
@@ -363,6 +824,24 @@ export class UmsService {
 
             return { success: true, data: parsed, cached: false, updatedAt: new Date().toISOString() };
         } catch (error) {
+            if (error.code === 'PASSWORD_RESET_REQUIRED') {
+                const cached = this.storage.getJson(cacheKey);
+                if (cached && Array.isArray(cached.data?.years) && cached.data.years.length > 0) {
+                    return {
+                        success: true,
+                        data: {
+                            ...cached.data,
+                            passwordResetRequired: true,
+                            resetInfo: error.resetInfo
+                        },
+                        cached: true,
+                        updatedAt: cached.updatedAt,
+                        passwordResetRequired: true,
+                        resetInfo: error.resetInfo
+                    };
+                }
+                throw error;
+            }
             console.error('Error in UmsService.getGPA:', error);
             const cached = this.storage.getJson(cacheKey);
             if (cached) {
@@ -399,6 +878,7 @@ export class UmsService {
         });
 
         const htmlText = await response.text();
+        this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
         const parsed = this.parser.parseCurrentCourses(htmlText);
         this.storage.setCache(cacheKey, parsed);
 
@@ -430,6 +910,7 @@ export class UmsService {
         });
 
         const htmlText = await response.text();
+        this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
         const parsed = this.parser.parseMyAccountInfo(htmlText);
         this.storage.setCache(cacheKey, parsed);
 
@@ -453,6 +934,7 @@ export class UmsService {
         });
 
         const htmlText = await response.text();
+        this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
         const parsed = this.parser.parseQuestionnaires(htmlText);
         return { success: true, data: parsed, updatedAt: new Date().toISOString() };
     }
@@ -488,6 +970,7 @@ export class UmsService {
         }
 
         const htmlText = await response.text();
+        this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
         const parsed = this.parser.parseQuestionnaireForm(htmlText, fallbackId);
 
         if (Array.isArray(parsed.taAssignIds) && parsed.taAssignIds.length > 0) {

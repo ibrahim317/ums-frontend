@@ -5,6 +5,7 @@ if (typeof global.File === 'undefined') {
 
 const express = require('express');
 const path = require('path');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 
 const db = require('./src/db/database');
@@ -33,6 +34,62 @@ const authenticateToken = (req, res, next) => {
     });
 };
 
+// In-memory session cookie store to preserve anti-forgery tokens across GET/POST requests
+const sessionCookiesMap = new Map();
+const pendingPasswordResets = new Map(); // resetSessionId -> { username, currentPassword, cookies, resetInfo, createdAt }
+const userResetSessionMap = new Map(); // username -> resetSessionId
+
+const cleanupExpiredPasswordResets = () => {
+    const now = Date.now();
+    for (const [id, entry] of pendingPasswordResets.entries()) {
+        if (now - entry.createdAt > 30 * 60 * 1000) {
+            pendingPasswordResets.delete(id);
+            if (userResetSessionMap.get(entry.username) === id) {
+                userResetSessionMap.delete(entry.username);
+            }
+        }
+    }
+};
+
+const storePendingPasswordReset = ({ username, currentPassword, cookies, resetInfo }) => {
+    cleanupExpiredPasswordResets();
+    const existingId = userResetSessionMap.get(username);
+    const resetSessionId = existingId && pendingPasswordResets.has(existingId)
+        ? existingId
+        : crypto.randomBytes(24).toString('hex');
+
+    pendingPasswordResets.set(resetSessionId, {
+        username,
+        currentPassword: currentPassword || null,
+        cookies: cookies || '',
+        resetInfo: resetInfo || {},
+        createdAt: Date.now()
+    });
+    userResetSessionMap.set(username, resetSessionId);
+
+    return {
+        passwordResetRequired: true,
+        resetSessionId,
+        resetInfo: {
+            username,
+            email: resetInfo?.email || '',
+            studentName: resetInfo?.studentName || '',
+            error: resetInfo?.error || '',
+            passwordPattern: resetInfo?.passwordPattern || umsClient.UMS_PASSWORD_REGEX.source
+        }
+    };
+};
+
+const getPasswordResetPayloadForUser = (error, username) => {
+    const userRecord = db.prepare('SELECT password FROM users WHERE username = ?').get(username);
+    return storePendingPasswordReset({
+        username,
+        currentPassword: userRecord?.password || null,
+        cookies: error.cookies || '',
+        resetInfo: error.resetInfo || {}
+    });
+};
+
 // --- AUTHENTICATION ENDPOINT ---
 app.post('/api/login', async (req, res) => {
     const { username, password } = req.body;
@@ -44,7 +101,7 @@ app.post('/api/login', async (req, res) => {
     try {
         // Attempt live login with UMS to verify credentials
         const initialCookies = await umsClient.loginToUMS(username, password);
-        sessionCookiesMap.set(username, { cookies: initialCookies, time: Date.now() });
+        sessionCookiesMap.set(username, { cookies: umsClient.mergeCookies(initialCookies, null), time: Date.now() });
 
         // If successful, upsert the credentials in SQLite
         const stmt = db.prepare(`
@@ -59,13 +116,150 @@ app.post('/api/login', async (req, res) => {
 
         res.json({ success: true, token });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = storePendingPasswordReset({
+                username,
+                currentPassword: password,
+                cookies: error.cookies,
+                resetInfo: error.resetInfo
+            });
+            return res.status(200).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error('Login Error:', error.message);
         res.status(401).json({ success: false, error: 'Invalid credentials or UMS unavailable.' });
     }
 });
 
-// In-memory session cookie store to preserve anti-forgery tokens across GET/POST requests
-const sessionCookiesMap = new Map();
+// --- PASSWORD RESET ENDPOINT ---
+app.post('/api/reset-password', async (req, res) => {
+    const { resetSessionId, newPassword, confirmPassword } = req.body || {};
+
+    try {
+        cleanupExpiredPasswordResets();
+        let activeSessionId = resetSessionId || null;
+        let session = activeSessionId ? pendingPasswordResets.get(activeSessionId) : null;
+
+        // Allow already-logged-in users to recover or initiate reset session via JWT
+        if (!session) {
+            const authHeader = req.headers['authorization'];
+            const token = authHeader && authHeader.split(' ')[1];
+            if (token) {
+                try {
+                    const decoded = jwt.verify(token, JWT_SECRET);
+                    const username = decoded.username;
+                    const mappedId = userResetSessionMap.get(username);
+                    if (mappedId && pendingPasswordResets.has(mappedId)) {
+                        activeSessionId = mappedId;
+                        session = pendingPasswordResets.get(mappedId);
+                    } else {
+                        const userRecord = db.prepare('SELECT password FROM users WHERE username = ?').get(username);
+                        if (userRecord) {
+                            try {
+                                await umsClient.loginToUMS(username, userRecord.password);
+                                return res.status(400).json({
+                                    success: false,
+                                    error: 'لا يطلب نظام UMS إعادة تعيين كلمة المرور حالياً لهذا الحساب.'
+                                });
+                            } catch (loginErr) {
+                                if (loginErr.code === 'PASSWORD_RESET_REQUIRED') {
+                                    const stored = storePendingPasswordReset({
+                                        username,
+                                        currentPassword: userRecord.password,
+                                        cookies: loginErr.cookies,
+                                        resetInfo: loginErr.resetInfo
+                                    });
+                                    activeSessionId = stored.resetSessionId;
+                                    session = pendingPasswordResets.get(activeSessionId);
+                                }
+                            }
+                        }
+                    }
+                } catch (jwtErr) {
+                    // Ignore invalid JWT, handled below
+                }
+            }
+        }
+
+        if (!session) {
+            return res.status(401).json({
+                success: false,
+                error: 'انتهت جلسة إعادة تعيين كلمة المرور. يرجى تسجيل الدخول مرة أخرى.'
+            });
+        }
+
+        const result = await umsClient.submitPasswordReset({
+            cookies: session.cookies,
+            username: session.username,
+            currentPassword: session.currentPassword,
+            email: session.resetInfo?.email || '',
+            requestVerificationToken: session.resetInfo?.requestVerificationToken || '',
+            newPassword,
+            confirmPassword
+        });
+
+        if (result.success) {
+            // Remove pending reset session
+            if (activeSessionId) pendingPasswordResets.delete(activeSessionId);
+            if (userResetSessionMap.get(session.username) === activeSessionId) {
+                userResetSessionMap.delete(session.username);
+            }
+
+            // Persist new password in SQLite and update active session cookies
+            db.prepare(`
+                INSERT INTO users (username, password)
+                VALUES (?, ?)
+                ON CONFLICT(username) DO UPDATE SET password = excluded.password
+            `).run(session.username, newPassword);
+
+            sessionCookiesMap.set(session.username, {
+                cookies: umsClient.mergeCookies(result.cookies, null),
+                time: Date.now()
+            });
+
+            const token = jwt.sign({ username: session.username }, JWT_SECRET, { expiresIn: '7d' });
+            return res.json({
+                success: true,
+                token,
+                username: session.username
+            });
+        }
+
+        // Update stored session with latest cookies and CSRF token for retry
+        session.cookies = result.cookies || session.cookies;
+        if (result.resetInfo) {
+            session.resetInfo = {
+                ...session.resetInfo,
+                ...result.resetInfo,
+                email: result.resetInfo.email || session.resetInfo?.email || '',
+                studentName: result.resetInfo.studentName || session.resetInfo?.studentName || ''
+            };
+        }
+        session.createdAt = Date.now();
+
+        return res.status(400).json({
+            success: false,
+            error: result.error || 'فشل تغيير كلمة المرور.',
+            resetSessionId: activeSessionId,
+            resetInfo: {
+                username: session.username,
+                email: session.resetInfo?.email || '',
+                studentName: session.resetInfo?.studentName || '',
+                error: result.error || '',
+                passwordPattern: session.resetInfo?.passwordPattern || umsClient.UMS_PASSWORD_REGEX.source
+            }
+        });
+    } catch (error) {
+        console.error('Reset Password Error:', error.message);
+        return res.status(500).json({
+            success: false,
+            error: 'تعذر إتمام تغيير كلمة المرور. يرجى المحاولة مرة أخرى.'
+        });
+    }
+});
 
 const mergeCookieStrings = (oldCookies, setCookieHeader) => {
     const cookieMap = new Map();
@@ -155,6 +349,14 @@ app.get('/api/academic-years', authenticateToken, async (req, res) => {
 
         res.json({ success: true, data: yearsData, cached: false });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = getPasswordResetPayloadForUser(error, username);
+            return res.status(428).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error(`Error fetching academic years for ${cacheKey}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve academic years.' });
     }
@@ -220,6 +422,32 @@ app.get('/api/grades/year-work', authenticateToken, async (req, res) => {
 
         res.json({ success: true, data: gradesData, cached: false, updatedAt: updatedRecord.updated_at });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = getPasswordResetPayloadForUser(error, username);
+            let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+            if (!cacheRecord && lang === 'ar') {
+                cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
+            }
+            if (cacheRecord) {
+                try {
+                    const parsedCache = JSON.parse(cacheRecord.data);
+                    if (Array.isArray(parsedCache.terms) && parsedCache.terms.length > 0) {
+                        return res.json({
+                            success: true,
+                            data: { ...parsedCache, ...payload },
+                            cached: true,
+                            updatedAt: cacheRecord.updated_at,
+                            ...payload
+                        });
+                    }
+                } catch (e) {}
+            }
+            return res.status(428).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error(`Error fetching year work grades for ${username}:`, error.message);
         
         // Attempt to serve expired cache on UMS failure
@@ -306,6 +534,32 @@ app.get('/api/grades/gpa', authenticateToken, async (req, res) => {
 
         res.json({ success: true, data: gpaData, cached: false, updatedAt: updatedRecord.updated_at });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = getPasswordResetPayloadForUser(error, username);
+            let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+            if (!cacheRecord && lang === 'ar') {
+                cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
+            }
+            if (cacheRecord) {
+                try {
+                    const parsedCache = JSON.parse(cacheRecord.data);
+                    if (Array.isArray(parsedCache.years) && parsedCache.years.length > 0) {
+                        return res.json({
+                            success: true,
+                            data: { ...parsedCache, ...payload },
+                            cached: true,
+                            updatedAt: cacheRecord.updated_at,
+                            ...payload
+                        });
+                    }
+                } catch (e) {}
+            }
+            return res.status(428).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error(`Error fetching GPA for ${username}:`, error.message);
 
         let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
@@ -366,6 +620,14 @@ app.get('/api/grades/current-courses', authenticateToken, async (req, res) => {
 
         res.json({ success: true, data: coursesData, cached: false, updatedAt: updatedRecord.updated_at });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = getPasswordResetPayloadForUser(error, username);
+            return res.status(428).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error(`Error fetching current courses for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve current courses.' });
     }
@@ -407,6 +669,14 @@ app.get('/api/grades/my-account', authenticateToken, async (req, res) => {
 
         res.json({ success: true, data: accountData, cached: false, updatedAt: updatedRecord.updated_at });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = getPasswordResetPayloadForUser(error, username);
+            return res.status(428).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error(`Error fetching my account for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve account info.' });
     }
@@ -423,6 +693,14 @@ app.get('/api/questionnaires', authenticateToken, async (req, res) => {
         const data = await gradesService.fetchQuestionnaires(culturedCookies);
         res.json({ success: true, data, updatedAt: new Date().toISOString() });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = getPasswordResetPayloadForUser(error, username);
+            return res.status(428).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error(`Error fetching questionnaires for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve questionnaires.' });
     }
@@ -447,6 +725,14 @@ app.get('/api/questionnaires/form', authenticateToken, async (req, res) => {
         }
         res.json({ success: true, data: form, updatedAt: new Date().toISOString() });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = getPasswordResetPayloadForUser(error, username);
+            return res.status(428).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error(`Error fetching questionnaire form for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve questionnaire form.' });
     }
@@ -473,6 +759,14 @@ app.post('/api/questionnaires/submit', authenticateToken, async (req, res) => {
             error: isSuccess ? null : 'فشل في حفظ إجابات الاستبيان.'
         });
     } catch (error) {
+        if (error.code === 'PASSWORD_RESET_REQUIRED') {
+            const payload = getPasswordResetPayloadForUser(error, username);
+            return res.status(428).json({
+                success: false,
+                ...payload,
+                error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
+            });
+        }
         console.error(`Error submitting questionnaire for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to submit questionnaire.' });
     }

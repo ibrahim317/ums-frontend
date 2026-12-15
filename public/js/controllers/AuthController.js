@@ -8,10 +8,11 @@ import { Dialog } from '../utils/Dialog.js';
  * handles credentials validation, and manages session logouts.
  */
 export class AuthController {
-    constructor(savedAccountsController, onAuthSuccess, onLogout) {
+    constructor(savedAccountsController, onAuthSuccess, onLogout, passwordResetController = null) {
         this.savedAccountsController = savedAccountsController;
         this.onAuthSuccess = onAuthSuccess;
         this.onLogout = onLogout;
+        this.passwordResetController = passwordResetController;
 
         this.loginView = document.getElementById('login-view');
         this.dashboardView = document.getElementById('dashboard-view');
@@ -102,6 +103,25 @@ export class AuthController {
                 saveAccount(username, password);
                 this.showDashboard();
                 if (this.onAuthSuccess) this.onAuthSuccess();
+            } else if (data.passwordResetRequired && this.passwordResetController) {
+                this.passwordResetController.open({
+                    resetSessionId: data.resetSessionId || null,
+                    resetInfo: data.resetInfo || {},
+                    username,
+                    currentPassword: password,
+                    mode: 'login',
+                    onSuccess: ({ token, username: resolvedUser, newPassword }) => {
+                        if (token) setToken(token);
+                        const finalUser = resolvedUser || username;
+                        if (finalUser && newPassword) {
+                            saveAccount(finalUser, newPassword);
+                            if (passwordInput) passwordInput.value = newPassword;
+                        }
+                        if (this.savedAccountsController) this.savedAccountsController.render();
+                        this.showDashboard();
+                        if (this.onAuthSuccess) this.onAuthSuccess();
+                    }
+                });
             } else {
                 this.showLoginError(data.error);
             }

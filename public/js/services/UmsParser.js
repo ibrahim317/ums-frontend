@@ -14,6 +14,135 @@ export class UmsParser {
     }
 
     /**
+     * Decodes HTML entities (including numeric hex/decimal entities used by ASP.NET Razor).
+     */
+    decodeHtmlEntities(str) {
+        if (!str || typeof str !== 'string') return '';
+        return str
+            .replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
+                const code = parseInt(hex, 16);
+                return isNaN(code) ? m : String.fromCodePoint(code);
+            })
+            .replace(/&#(\d+);/g, (m, dec) => {
+                const code = parseInt(dec, 10);
+                return isNaN(code) ? m : String.fromCodePoint(code);
+            })
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;|&apos;/g, "'")
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&nbsp;/g, ' ')
+            .replace(/&amp;/g, '&');
+    }
+
+    /**
+     * Detects whether raw HTML is the UMS forced password reset page (/App/SetPassword).
+     */
+    isPasswordResetHtml(htmlText) {
+        if (!htmlText || typeof htmlText !== 'string') return false;
+        const doc = this._getDoc(htmlText);
+        if (doc.querySelector('form#PasswordForm')) return true;
+        const forms = doc.querySelectorAll('form[action]');
+        for (const f of forms) {
+            const action = (f.getAttribute('action') || '').trim();
+            if (/\/App\/SetPassword(\/|\?|$)/i.test(action)) return true;
+        }
+        return Boolean(doc.querySelector('input[name="NewPassword"]') && doc.querySelector('input[name="ConfirmPassword"]'));
+    }
+
+    /**
+     * Extracts tempdataval (error) and tempsuccess messages embedded by UMS in inline scripts.
+     */
+    extractTempDataMessages(htmlText) {
+        if (!htmlText || typeof htmlText !== 'string') return { error: '', success: '' };
+        const extractVar = (varName) => {
+            const regex = new RegExp(
+                `var\\s+${varName}\\s*=\\s*(?:\`([\\s\\S]*?)\`|'((?:\\\\'|[^'])*)'|"((?:\\\\"|[^"])*)")`
+            );
+            const match = htmlText.match(regex);
+            if (!match) return '';
+            const raw = match[1] ?? match[2] ?? match[3] ?? '';
+            return this.decodeHtmlEntities(raw).replace(/\\n/g, '\n').trim();
+        };
+        return {
+            error: extractVar('tempdataval'),
+            success: extractVar('tempsuccess')
+        };
+    }
+
+    /**
+     * Parses the UMS /App/SetPassword HTML page.
+     */
+    parsePasswordResetPage(htmlText) {
+        const doc = this._getDoc(htmlText || '');
+        let form = doc.querySelector('form#PasswordForm');
+        if (!form) {
+            for (const f of doc.querySelectorAll('form[action]')) {
+                if (/\/App\/SetPassword/i.test(f.getAttribute('action') || '')) {
+                    form = f;
+                    break;
+                }
+            }
+        }
+
+        const isPasswordReset = Boolean(
+            form || (doc.querySelector('input[name="NewPassword"]') && doc.querySelector('input[name="ConfirmPassword"]'))
+        );
+
+        const scope = form || doc;
+        const requestVerificationToken =
+            scope.querySelector('input[name="__RequestVerificationToken"]')?.value
+            || doc.querySelector('input[name="__RequestVerificationToken"]')?.value
+            || '';
+        const email = (
+            scope.querySelector('input[name="Email"], input#Email')?.value
+            || doc.querySelector('input[name="Email"], input#Email')?.value
+            || ''
+        ).trim();
+
+        let studentName = '';
+        doc.querySelectorAll('.sign_info_content ul li').forEach((li) => {
+            const txt = (li.textContent || '').replace(/\s+/g, ' ').trim();
+            if (/اسم المستخدم|user\s*name/i.test(txt)) {
+                const parts = txt.split(':');
+                if (parts.length > 1) {
+                    studentName = parts.slice(1).join(':').trim();
+                }
+            }
+        });
+
+        const tempMsgs = this.extractTempDataMessages(htmlText);
+        let error = tempMsgs.error;
+
+        if (!error) {
+            const validationErrors = [];
+            scope.querySelectorAll('.field-validation-error, .validation-summary-errors li, span[data-valmsg-for]').forEach((el) => {
+                const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (txt && !validationErrors.includes(txt)) {
+                    validationErrors.push(txt);
+                }
+            });
+            if (validationErrors.length > 0) {
+                error = validationErrors.join(' - ');
+            }
+        }
+
+        const passwordInput = doc.querySelector('input#NewPassword, input[name="NewPassword"]');
+        const passwordPattern = passwordInput?.getAttribute('data-val-regex-pattern')
+            || '^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[@$#!%*?&])[A-Za-z\\d@$#!%*?&]{8,}$';
+
+        return {
+            isPasswordReset,
+            requestVerificationToken,
+            email,
+            studentName,
+            error,
+            successMessage: tempMsgs.success,
+            passwordPattern
+        };
+    }
+
+    /**
      * Parses the student's year-work grades page.
      * @param {string} htmlText 
      * @returns {Object} Structured year work grades data

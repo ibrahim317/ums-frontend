@@ -1,9 +1,10 @@
 import { fetchAcademicYears, fetchYearWorkGrades, fetchGPA, fetchCurrentCourses, fetchMyAccountInfo } from '../api.js';
+import { setToken, saveAccount, getSavedAccounts } from '../auth.js';
 import { appState } from '../services/AppState.js';
 import { renderYearWorkGrades, renderSummerBreak } from '../components/YearWorkRenderer.js';
 import { renderGPA } from '../components/GPARenderer.js';
 import { renderPredictor } from '../components/PredictorRenderer.js';
-import { renderQuestionnaireBlock, renderPaymentBlock } from '../components/QuestionnaireRenderer.js';
+import { renderQuestionnaireBlock, renderPaymentBlock, renderPasswordResetBlock } from '../components/QuestionnaireRenderer.js';
 import { TextNormalizer } from '../utils/TextNormalizer.js';
 
 /**
@@ -11,11 +12,12 @@ import { TextNormalizer } from '../utils/TextNormalizer.js';
  * background data prefetching, cache timing sync, and main panels rendering.
  */
 export class DashboardController {
-    constructor(searchService, updaterService, logoutCallback, searchController) {
+    constructor(searchService, updaterService, logoutCallback, searchController, passwordResetController = null) {
         this.searchService = searchService;
         this.updaterService = updaterService;
         this.logoutCallback = logoutCallback;
         this.searchController = searchController;
+        this.passwordResetController = passwordResetController;
 
         this.loader = document.getElementById('loader');
         this.errorContainer = document.getElementById('error-container');
@@ -42,6 +44,98 @@ export class DashboardController {
         this.fetchedVersion = null;
         this.yearWorkSummerBreak = false;
         this.yearWorkFetchPromises = new Map();
+        this.pendingPasswordReset = null;
+        this.passwordResetPrompted = false;
+    }
+
+    _resolveCurrentPassword(username) {
+        try {
+            const rawCreds = localStorage.getItem('ums_credentials');
+            if (rawCreds) {
+                const parsed = JSON.parse(rawCreds);
+                if (parsed?.password && (!username || !parsed.username || parsed.username === username)) {
+                    return parsed.password;
+                }
+            }
+        } catch (e) {}
+
+        if (username) {
+            const saved = getSavedAccounts().find((acc) => acc.username === username);
+            if (saved?.password) return saved.password;
+        }
+        return null;
+    }
+
+    handlePasswordResetRequired(payload = {}, forceOpen = false) {
+        const resetInfo = payload.resetInfo || payload.data?.resetInfo || {};
+        const resetSessionId = payload.resetSessionId || payload.data?.resetSessionId || this.pendingPasswordReset?.resetSessionId || null;
+
+        this.pendingPasswordReset = {
+            resetSessionId,
+            resetInfo: {
+                ...(this.pendingPasswordReset?.resetInfo || {}),
+                ...resetInfo
+            }
+        };
+
+        if (!this.passwordResetController) return;
+        if (!forceOpen && (this.passwordResetPrompted || this.passwordResetController.isOpen)) {
+            return;
+        }
+
+        this.passwordResetPrompted = true;
+        const username = this.pendingPasswordReset.resetInfo?.username || '';
+        const currentPassword = this._resolveCurrentPassword(username);
+
+        this.passwordResetController.open({
+            resetSessionId: this.pendingPasswordReset.resetSessionId,
+            resetInfo: this.pendingPasswordReset.resetInfo,
+            username,
+            currentPassword,
+            mode: 'dashboard',
+            onSuccess: async ({ token, username: resolvedUser, newPassword }) => {
+                if (token) setToken(token);
+                const finalUser = resolvedUser || username;
+                if (finalUser && newPassword) {
+                    saveAccount(finalUser, newPassword);
+                }
+                this.pendingPasswordReset = null;
+                this.passwordResetPrompted = false;
+                await this._handlePasswordResetCompleted();
+            }
+        });
+    }
+
+    openPasswordResetModal() {
+        this.handlePasswordResetRequired(this.pendingPasswordReset || {}, true);
+    }
+
+    async _handlePasswordResetCompleted() {
+        appState.cachedAcademicYears = null;
+        appState.cachedYearWorkData.clear();
+        appState.cachedGPAData = null;
+        appState.cachedCurrentCourses = null;
+        appState.cachedMyAccount = null;
+        this.yearWorkFetchPromises.clear();
+
+        await this.loadAcademicYears();
+        const selectedYear = this.yearSelect ? this.yearSelect.value : '';
+        await Promise.allSettled([
+            this.loadYearWorkGrades(selectedYear, true),
+            this.loadGPA(true)
+        ]);
+
+        const activeLink = document.querySelector('.sidebar-link.active');
+        const activeTargetId = activeLink ? activeLink.getAttribute('data-target') : '';
+        if (activeTargetId === 'predictor-tab') {
+            await this.loadPredictorData(true);
+        } else if (activeTargetId === 'analytics-tab') {
+            await this.loadAnalyticsData(true);
+        } else if (activeTargetId === 'year-work-tab' && this.yearWorkTab) {
+            this.yearWorkTab.classList.remove('hidden');
+        } else if (activeTargetId === 'gpa-tab' && this.gpaTab) {
+            this.gpaTab.classList.remove('hidden');
+        }
     }
 
     /**
@@ -159,6 +253,8 @@ export class DashboardController {
      */
     resetUI() {
         this.yearWorkFetchPromises.clear();
+        this.pendingPasswordReset = null;
+        this.passwordResetPrompted = false;
         if (appState.attemptedYearWorkYears) {
             appState.attemptedYearWorkYears.clear();
         }
@@ -301,6 +397,8 @@ export class DashboardController {
                 if (data.success) {
                     appState.cachedCurrentCourses = data.data;
                     appState.currentCoursesCacheTime = data.updatedAt;
+                } else if (data.passwordResetRequired) {
+                    this.handlePasswordResetRequired(data);
                 }
             } catch (err) {
                 console.warn('Initial current courses fetch failed:', err);
@@ -315,8 +413,8 @@ export class DashboardController {
         this.hideLoader();
         if (progressContainer) progressContainer.classList.add('hidden');
 
-        // If both critical tasks (year work + GPA) failed, show error
-        if (task2Failed && task3Failed && !this.yearWorkSummerBreak) {
+        // If both critical tasks (year work + GPA) failed, show error (unless password reset or summer break handled it)
+        if (task2Failed && task3Failed && !this.yearWorkSummerBreak && !this.pendingPasswordReset) {
             this.showError('حدث خطأ أثناء جلب البيانات. تأكد من اتصالك بالإنترنت وأعد المحاولة.');
             return;
         }
@@ -464,6 +562,9 @@ export class DashboardController {
                     }
                 }
             } else {
+                if (data.passwordResetRequired) {
+                    this.handlePasswordResetRequired(data);
+                }
                 console.warn('Academic years fetch returned error:', data.error);
                 if (this.yearSelect) {
                     this.yearSelect.innerHTML = '<option value="">غير متاح حالياً</option>';
@@ -528,7 +629,13 @@ export class DashboardController {
      */
     async _applyBlockBannerIfNeeded(containerId, payload, hasCachedData) {
         if (!payload) return;
-        if (payload.blockedByQuestionnaires) {
+        if (payload.passwordResetRequired) {
+            renderPasswordResetBlock(containerId, {
+                hasCachedData,
+                onOpenReset: () => this.openPasswordResetModal()
+            });
+            this.handlePasswordResetRequired(payload);
+        } else if (payload.blockedByQuestionnaires) {
             await renderQuestionnaireBlock(
                 containerId,
                 payload.questionnaires || null,
@@ -661,6 +768,15 @@ export class DashboardController {
                     if (this.predictorTab) this.predictorTab.classList.remove('hidden');
                 }
             } else {
+                if (data.passwordResetRequired || coursesData.passwordResetRequired) {
+                    const resetPayload = data.passwordResetRequired ? data : coursesData;
+                    await this._applyBlockBannerIfNeeded('predictor-container', resetPayload, false);
+                    this.hideLoader();
+                    if (activeTargetId === 'predictor-tab' && this.predictorTab) {
+                        this.predictorTab.classList.remove('hidden');
+                    }
+                    return;
+                }
                 if (response.status === 401 || response.status === 403 || coursesRes.status === 401 || coursesRes.status === 403) {
                     if (this.logoutCallback) this.logoutCallback();
                 } else {
@@ -749,6 +865,14 @@ export class DashboardController {
                     if (this.analyticsTab) this.analyticsTab.classList.remove('hidden');
                 }
             } else {
+                if (accountData.passwordResetRequired) {
+                    await this._applyBlockBannerIfNeeded('analytics-container', accountData, false);
+                    this.hideLoader();
+                    if (activeTargetId === 'analytics-tab' && this.analyticsTab) {
+                        this.analyticsTab.classList.remove('hidden');
+                    }
+                    return;
+                }
                 if (accountRes.status === 401 || accountRes.status === 403) {
                     if (this.logoutCallback) this.logoutCallback();
                 } else {
@@ -875,6 +999,14 @@ export class DashboardController {
                     if (this.yearWorkTab) this.yearWorkTab.classList.remove('hidden');
                 }
             } else {
+                if (data.passwordResetRequired) {
+                    await this._applyBlockBannerIfNeeded('grades-container', data, false);
+                    this.hideLoader();
+                    if (activeTargetId === 'year-work-tab' && this.yearWorkTab) {
+                        this.yearWorkTab.classList.remove('hidden');
+                    }
+                    return;
+                }
                 if (response.status === 401 || response.status === 403) {
                     if (this.logoutCallback) this.logoutCallback();
                 } else if (this._isSummerBreak()) {
@@ -988,6 +1120,14 @@ export class DashboardController {
                     if (this.gpaTab) this.gpaTab.classList.remove('hidden');
                 }
             } else {
+                if (data.passwordResetRequired) {
+                    await this._applyBlockBannerIfNeeded('gpa-container', data, false);
+                    this.hideLoader();
+                    if (activeTargetId === 'gpa-tab' && this.gpaTab) {
+                        this.gpaTab.classList.remove('hidden');
+                    }
+                    return;
+                }
                 if (response.status === 401 || response.status === 403) {
                     if (this.logoutCallback) this.logoutCallback();
                 } else {

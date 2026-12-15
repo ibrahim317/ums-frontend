@@ -100,22 +100,22 @@ export class HttpClient {
             }
         }
         
-        const cookies = [];
+        const cookieMap = new Map();
         for (let part of cookieStrings) {
             part = part.trim();
             if (!part) continue;
             const mainPart = part.split(';')[0].trim();
-            if (mainPart && mainPart.includes('=')) {
-                const key = mainPart.split('=')[0].trim().toLowerCase();
-                if (['path', 'domain', 'expires', 'secure', 'httponly', 'samesite'].includes(key)) {
+            const eqIdx = mainPart.indexOf('=');
+            if (eqIdx > 0) {
+                const key = mainPart.slice(0, eqIdx).trim();
+                const val = mainPart.slice(eqIdx + 1).trim();
+                if (!key || ['path', 'domain', 'expires', 'max-age', 'secure', 'httponly', 'samesite', 'priority'].includes(key.toLowerCase())) {
                     continue;
                 }
-                if (!cookies.some(c => c.toLowerCase().startsWith(key + '='))) {
-                    cookies.push(mainPart);
-                }
+                cookieMap.set(key, val);
             }
         }
-        return cookies.join('; ');
+        return Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
     }
 
     static mergeCookies(oldCookies, newCookies) {
