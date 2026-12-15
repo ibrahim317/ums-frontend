@@ -16,6 +16,14 @@ class PasswordResetRequiredError extends Error {
     }
 }
 
+class InvalidCredentialsError extends Error {
+    constructor(message = 'تغيّرت كلمة مرور حسابك في نظام UMS أو أن بيانات الدخول غير صحيحة.') {
+        super(message);
+        this.name = 'InvalidCredentialsError';
+        this.code = 'INVALID_CREDENTIALS';
+    }
+}
+
 const COOKIE_ATTRS = new Set([
     'path', 'domain', 'expires', 'max-age', 'secure', 'httponly', 'samesite', 'priority'
 ]);
@@ -285,11 +293,17 @@ const loginToUMS = async (username, password) => {
             'Cookie': initialCookies
         },
         maxRedirects: 0,
-        validateStatus: (status) => status >= 200 && status < 304
+        validateStatus: (status) => status >= 200 && status < 600
     });
 
+    if (postResponse.status >= 500) {
+        throw new Error(`UMS server error (${postResponse.status})`);
+    }
+
     if (postResponse.status !== 302 && postResponse.status !== 301 && postResponse.status !== 303) {
-        throw new Error('Invalid credentials');
+        const html = typeof postResponse.data === 'string' ? postResponse.data : '';
+        const msgs = extractTempDataMessages(html);
+        throw new InvalidCredentialsError(msgs.error || 'تغيّرت كلمة مرور حسابك في نظام UMS أو أن بيانات الدخول غير صحيحة.');
     }
 
     let combinedCookies = mergeCookies(initialCookies, postResponse.headers['set-cookie']);
@@ -544,6 +558,7 @@ const verifyNewPasswordLogin = async ({
 module.exports = {
     UMS_PASSWORD_REGEX,
     PasswordResetRequiredError,
+    InvalidCredentialsError,
     extractCookies,
     mergeCookies,
     withCulture,

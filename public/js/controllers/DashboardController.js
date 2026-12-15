@@ -4,7 +4,7 @@ import { appState } from '../services/AppState.js';
 import { renderYearWorkGrades, renderSummerBreak } from '../components/YearWorkRenderer.js';
 import { renderGPA } from '../components/GPARenderer.js';
 import { renderPredictor } from '../components/PredictorRenderer.js';
-import { renderQuestionnaireBlock, renderPaymentBlock, renderPasswordResetBlock } from '../components/QuestionnaireRenderer.js';
+import { renderQuestionnaireBlock, renderPaymentBlock, renderPasswordResetBlock, renderCredentialsChangedBlock, clearBlockBanner } from '../components/QuestionnaireRenderer.js';
 import { TextNormalizer } from '../utils/TextNormalizer.js';
 
 /**
@@ -12,12 +12,13 @@ import { TextNormalizer } from '../utils/TextNormalizer.js';
  * background data prefetching, cache timing sync, and main panels rendering.
  */
 export class DashboardController {
-    constructor(searchService, updaterService, logoutCallback, searchController, passwordResetController = null) {
+    constructor(searchService, updaterService, logoutCallback, searchController, passwordResetController = null, updateCredentialsController = null) {
         this.searchService = searchService;
         this.updaterService = updaterService;
         this.logoutCallback = logoutCallback;
         this.searchController = searchController;
         this.passwordResetController = passwordResetController;
+        this.updateCredentialsController = updateCredentialsController;
 
         this.loader = document.getElementById('loader');
         this.errorContainer = document.getElementById('error-container');
@@ -46,6 +47,102 @@ export class DashboardController {
         this.yearWorkFetchPromises = new Map();
         this.pendingPasswordReset = null;
         this.passwordResetPrompted = false;
+        this.pendingCredentialsChanged = null;
+        this.credentialsChangedPrompted = false;
+        this.toastTimer = null;
+    }
+
+    /**
+     * Strips transient block/status flags from a payload so content diffs compare pure academic data.
+     */
+    _stripTransientFlags(payload) {
+        if (!payload || typeof payload !== 'object') return payload;
+        if (Array.isArray(payload)) return payload;
+        const {
+            blockedByQuestionnaires,
+            blockedByPayment,
+            questionnaires,
+            paymentUrl,
+            passwordResetRequired,
+            resetInfo,
+            resetSessionId,
+            credentialsChanged,
+            username,
+            fallback,
+            cached,
+            changed,
+            ...core
+        } = payload;
+        return core;
+    }
+
+    _isSameContent(a, b) {
+        if (!a || !b) return false;
+        try {
+            return JSON.stringify(this._stripTransientFlags(a)) === JSON.stringify(this._stripTransientFlags(b));
+        } catch (e) {
+            return false;
+        }
+    }
+
+    showToast(message, variant = 'info', durationMs = 3000) {
+        const toast = document.getElementById('dashboard-toast');
+        if (!toast || !message) return;
+        toast.textContent = message;
+        toast.classList.remove('hidden', 'toast-warning', 'toast-success');
+        if (variant === 'warning') toast.classList.add('toast-warning');
+        if (variant === 'success') toast.classList.add('toast-success');
+        if (this.toastTimer) clearTimeout(this.toastTimer);
+        this.toastTimer = setTimeout(() => {
+            toast.classList.add('hidden');
+        }, durationMs);
+    }
+
+    _resolveCurrentUsername(fallbackUsername = '') {
+        if (fallbackUsername) return fallbackUsername;
+        try {
+            const rawCreds = localStorage.getItem('ums_credentials');
+            if (rawCreds) {
+                const parsed = JSON.parse(rawCreds);
+                if (parsed?.username) return parsed.username;
+            }
+        } catch (e) {}
+        const saved = getSavedAccounts();
+        if (saved.length > 0) return saved[saved.length - 1].username || '';
+        return '';
+    }
+
+    handleCredentialsChanged(payload = {}, forceOpen = false) {
+        const username = this._resolveCurrentUsername(payload.username || payload.data?.username || '');
+        this.pendingCredentialsChanged = { username };
+
+        if (!this.updateCredentialsController) return;
+        if (!forceOpen && (this.credentialsChangedPrompted || this.updateCredentialsController.isOpen)) {
+            return;
+        }
+
+        this.credentialsChangedPrompted = true;
+        this.updateCredentialsController.open({
+            username,
+            onSuccess: async ({ token, username: resolvedUser, password }) => {
+                if (token) setToken(token);
+                if (resolvedUser && password) {
+                    saveAccount(resolvedUser, password);
+                }
+                this.pendingCredentialsChanged = null;
+                this.credentialsChangedPrompted = false;
+                await this._handleAuthRecovered();
+            },
+            onPasswordResetRequired: (resetData) => {
+                this.pendingCredentialsChanged = null;
+                this.credentialsChangedPrompted = false;
+                this.handlePasswordResetRequired(resetData, true);
+            }
+        });
+    }
+
+    openUpdateCredentialsModal() {
+        this.handleCredentialsChanged(this.pendingCredentialsChanged || {}, true);
     }
 
     _resolveCurrentPassword(username) {
@@ -111,14 +208,20 @@ export class DashboardController {
     }
 
     async _handlePasswordResetCompleted() {
-        appState.cachedAcademicYears = null;
-        appState.cachedYearWorkData.clear();
-        appState.cachedGPAData = null;
-        appState.cachedCurrentCourses = null;
-        appState.cachedMyAccount = null;
-        this.yearWorkFetchPromises.clear();
+        await this._handleAuthRecovered();
+    }
 
-        await this.loadAcademicYears();
+    /**
+     * Refreshes dashboard data after password reset or external password update
+     * WITHOUT clearing existing cached data first (diff-only updates).
+     */
+    async _handleAuthRecovered() {
+        clearBlockBanner('grades-container');
+        clearBlockBanner('gpa-container');
+        clearBlockBanner('predictor-container');
+        clearBlockBanner('analytics-container');
+
+        await this.loadAcademicYears(true);
         const selectedYear = this.yearSelect ? this.yearSelect.value : '';
         await Promise.allSettled([
             this.loadYearWorkGrades(selectedYear, true),
@@ -255,6 +358,8 @@ export class DashboardController {
         this.yearWorkFetchPromises.clear();
         this.pendingPasswordReset = null;
         this.passwordResetPrompted = false;
+        this.pendingCredentialsChanged = null;
+        this.credentialsChangedPrompted = false;
         if (appState.attemptedYearWorkYears) {
             appState.attemptedYearWorkYears.clear();
         }
@@ -399,6 +504,8 @@ export class DashboardController {
                     appState.currentCoursesCacheTime = data.updatedAt;
                 } else if (data.passwordResetRequired) {
                     this.handlePasswordResetRequired(data);
+                } else if (data.credentialsChanged) {
+                    this.handleCredentialsChanged(data);
                 }
             } catch (err) {
                 console.warn('Initial current courses fetch failed:', err);
@@ -413,8 +520,8 @@ export class DashboardController {
         this.hideLoader();
         if (progressContainer) progressContainer.classList.add('hidden');
 
-        // If both critical tasks (year work + GPA) failed, show error (unless password reset or summer break handled it)
-        if (task2Failed && task3Failed && !this.yearWorkSummerBreak && !this.pendingPasswordReset) {
+        // If both critical tasks (year work + GPA) failed, show error (unless password reset, credentials changed, or summer break handled it)
+        if (task2Failed && task3Failed && !this.yearWorkSummerBreak && !this.pendingPasswordReset && !this.pendingCredentialsChanged) {
             this.showError('حدث خطأ أثناء جلب البيانات. تأكد من اتصالك بالإنترنت وأعد المحاولة.');
             return;
         }
@@ -537,23 +644,42 @@ export class DashboardController {
 
     /**
      * Fetches year terms values for the select dropdown options.
+     * Diff-aware: preserves existing dropdown when UMS fails or returns unchanged options.
      */
-    async loadAcademicYears() {
-        if (appState.cachedAcademicYears) return;
+    async loadAcademicYears(force = false) {
+        if (appState.cachedAcademicYears && !force) return;
 
         try {
-            const data = await fetchAcademicYears();
+            const data = await fetchAcademicYears(force);
             if (data.success) {
+                if (data.passwordResetRequired) {
+                    this.handlePasswordResetRequired(data);
+                } else if (data.credentialsChanged) {
+                    this.handleCredentialsChanged(data);
+                }
+
+                const hasFreshYears = Array.isArray(data.data) && data.data.length > 0;
+                if (!hasFreshYears && Array.isArray(appState.cachedAcademicYears) && appState.cachedAcademicYears.length > 0) {
+                    return;
+                }
+
+                const prevSelected = this.yearSelect ? this.yearSelect.value : '';
+                const sameAsPrev = this._isSameContent(appState.cachedAcademicYears, data.data);
                 appState.cachedAcademicYears = data.data;
-                if (this.yearSelect) {
+
+                if (this.yearSelect && (!sameAsPrev || this.yearSelect.disabled || this.yearSelect.options.length <= 1)) {
                     this.yearSelect.innerHTML = '';
 
-                    if (Array.isArray(appState.cachedAcademicYears) && appState.cachedAcademicYears.length > 0) {
+                    if (hasFreshYears) {
                         appState.cachedAcademicYears.forEach(year => {
                             const option = document.createElement('option');
                             option.value = year.Value;
                             option.textContent = year.Text;
-                            if (year.Selected) option.selected = true;
+                            if (prevSelected && String(year.Value) === String(prevSelected)) {
+                                option.selected = true;
+                            } else if (!prevSelected && year.Selected) {
+                                option.selected = true;
+                            }
                             this.yearSelect.appendChild(option);
                         });
                         this.yearSelect.disabled = false;
@@ -564,16 +690,18 @@ export class DashboardController {
             } else {
                 if (data.passwordResetRequired) {
                     this.handlePasswordResetRequired(data);
+                } else if (data.credentialsChanged) {
+                    this.handleCredentialsChanged(data);
                 }
                 console.warn('Academic years fetch returned error:', data.error);
-                if (this.yearSelect) {
+                if (this.yearSelect && (!appState.cachedAcademicYears || appState.cachedAcademicYears.length === 0)) {
                     this.yearSelect.innerHTML = '<option value="">غير متاح حالياً</option>';
                     this.yearSelect.disabled = true;
                 }
             }
         } catch (error) {
             console.warn('Academic years fetch failed:', error);
-            if (this.yearSelect) {
+            if (this.yearSelect && (!appState.cachedAcademicYears || appState.cachedAcademicYears.length === 0)) {
                 this.yearSelect.innerHTML = '<option value="">غير متاح حالياً</option>';
                 this.yearSelect.disabled = true;
             }
@@ -628,13 +756,22 @@ export class DashboardController {
      * When hasCachedData is true, the banner is prepended above the existing cached grades.
      */
     async _applyBlockBannerIfNeeded(containerId, payload, hasCachedData) {
-        if (!payload) return;
+        if (!payload) {
+            clearBlockBanner(containerId);
+            return;
+        }
         if (payload.passwordResetRequired) {
             renderPasswordResetBlock(containerId, {
                 hasCachedData,
                 onOpenReset: () => this.openPasswordResetModal()
             });
             this.handlePasswordResetRequired(payload);
+        } else if (payload.credentialsChanged) {
+            renderCredentialsChangedBlock(containerId, {
+                hasCachedData,
+                onOpenUpdate: () => this.openUpdateCredentialsModal()
+            });
+            this.handleCredentialsChanged(payload);
         } else if (payload.blockedByQuestionnaires) {
             await renderQuestionnaireBlock(
                 containerId,
@@ -653,6 +790,8 @@ export class DashboardController {
                     onRetry: () => this._handleQuestionnairesCompleted()
                 }
             );
+        } else {
+            clearBlockBanner(containerId);
         }
     }
 
@@ -682,6 +821,7 @@ export class DashboardController {
     async loadPredictorData(force = false) {
         const activeLink = document.querySelector('.sidebar-link.active');
         const activeTargetId = activeLink ? activeLink.getAttribute('data-target') : '';
+        const predictorContainer = document.getElementById('predictor-container');
 
         if (appState.currentYearWorkGrades && appState.cachedCurrentCourses && !force) {
             const hasCachedTerms = Array.isArray(appState.currentYearWorkGrades?.terms) && appState.currentYearWorkGrades.terms.length > 0;
@@ -694,13 +834,26 @@ export class DashboardController {
             return;
         }
 
-        this.showLoader();
+        const hasExistingUI = Boolean(
+            force &&
+            appState.currentYearWorkGrades &&
+            appState.cachedCurrentCourses &&
+            predictorContainer &&
+            predictorContainer.children.length > 0
+        );
+
+        if (!hasExistingUI) {
+            this.showLoader();
+        }
         const navRevalidateBtn = document.getElementById('nav-revalidate-btn');
         if (force && navRevalidateBtn) {
             navRevalidateBtn.classList.add('spinning');
             navRevalidateBtn.disabled = true;
         }
         try {
+            const prevYearWork = appState.currentYearWorkGrades;
+            const prevCourses = appState.cachedCurrentCourses;
+
             // Fetch Year Work
             const response = await fetchYearWorkGrades('', force);
             const data = await response.json();
@@ -715,15 +868,23 @@ export class DashboardController {
             }
 
             if (data.success && coursesData.success) {
-                appState.cachedCurrentCourses = coursesData.data;
+                const coursesChanged = !this._isSameContent(prevCourses, coursesData.data);
+                if (coursesChanged || !prevCourses) {
+                    appState.cachedCurrentCourses = coursesData.data;
+                }
                 appState.currentCoursesCacheTime = coursesData.updatedAt;
 
-                if ((!Array.isArray(data.data?.terms) || data.data.terms.length === 0) && Array.isArray(appState.currentYearWorkGrades?.terms) && appState.currentYearWorkGrades.terms.length > 0) {
-                    data.data.terms = appState.currentYearWorkGrades.terms;
+                if ((!Array.isArray(data.data?.terms) || data.data.terms.length === 0) && Array.isArray(prevYearWork?.terms) && prevYearWork.terms.length > 0) {
+                    data.data.terms = prevYearWork.terms;
                 }
 
                 const hasCachedTerms = Array.isArray(data.data?.terms) && data.data.terms.length > 0;
-                const isBlocked = Boolean(data.data?.blockedByQuestionnaires || data.data?.blockedByPayment);
+                const isBlocked = Boolean(
+                    data.data?.blockedByQuestionnaires ||
+                    data.data?.blockedByPayment ||
+                    data.data?.passwordResetRequired ||
+                    data.data?.credentialsChanged
+                );
 
                 if (isBlocked && !hasCachedTerms) {
                     await this._applyBlockBannerIfNeeded('predictor-container', data.data, false);
@@ -734,33 +895,48 @@ export class DashboardController {
                     return;
                 }
 
-                appState.currentYearWorkGrades = data.data;
+                const ywChanged = !this._isSameContent(prevYearWork, data.data);
+                const needsRender = !hasExistingUI || ywChanged || coursesChanged;
+
+                appState.currentYearWorkGrades = ywChanged || !prevYearWork ? data.data : { ...prevYearWork, ...data.data };
                 appState.currentYearWorkCacheTime = data.updatedAt;
 
-                appState.cachedYearWorkData.set('', { data: data.data, updatedAt: data.updatedAt });
+                appState.cachedYearWorkData.set('', { data: appState.currentYearWorkGrades, updatedAt: data.updatedAt });
 
-                renderPredictor('predictor-container', appState.currentYearWorkGrades, appState.cachedCurrentCourses);
-                await this._applyBlockBannerIfNeeded('predictor-container', appState.currentYearWorkGrades, hasCachedTerms);
+                if (needsRender) {
+                    renderPredictor('predictor-container', appState.currentYearWorkGrades, appState.cachedCurrentCourses);
+                }
+                await this._applyBlockBannerIfNeeded('predictor-container', data.data, hasCachedTerms);
 
                 if (this.yearSelect && !this.yearSelect.value) {
-                    renderYearWorkGrades(
-                        'grades-container',
-                        data.data,
-                        (name) => this.searchController.openSubjectByName(name)
-                    );
+                    const gradesEl = document.getElementById('grades-container');
+                    if (ywChanged || !gradesEl || gradesEl.children.length === 0) {
+                        renderYearWorkGrades(
+                            'grades-container',
+                            appState.currentYearWorkGrades,
+                            (name) => this.searchController.openSubjectByName(name)
+                        );
+                    }
                     await this._applyBlockBannerIfNeeded('grades-container', data.data, hasCachedTerms);
                     appState.yearWorkCacheTime = data.updatedAt;
                 }
 
                 const ywYearLabel = this.resolveYearLabel('');
-                if (ywYearLabel) {
-                    this.searchService.addYearWorkData(ywYearLabel, data.data);
+                if (ywYearLabel && (ywChanged || !prevYearWork)) {
+                    this.searchService.addYearWorkData(ywYearLabel, appState.currentYearWorkGrades);
                     appState.currentYearWorkLabel = ywYearLabel;
                     appState.attemptedYearWorkYears.add(ywYearLabel);
                 }
 
                 if (activeTargetId === 'predictor-tab') {
                     this.updateNavCacheInfo(appState.currentYearWorkCacheTime, () => this.loadPredictorData(true));
+                    if (force) {
+                        if (data.fallback || coursesData.fallback) {
+                            this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        } else if (!isBlocked) {
+                            this.showToast(ywChanged || coursesChanged ? 'تم تحديث البيانات بنجاح' : 'البيانات محدثة بالفعل', ywChanged || coursesChanged ? 'success' : 'info');
+                        }
+                    }
                 }
 
                 this.hideLoader();
@@ -770,7 +946,16 @@ export class DashboardController {
             } else {
                 if (data.passwordResetRequired || coursesData.passwordResetRequired) {
                     const resetPayload = data.passwordResetRequired ? data : coursesData;
-                    await this._applyBlockBannerIfNeeded('predictor-container', resetPayload, false);
+                    await this._applyBlockBannerIfNeeded('predictor-container', resetPayload, hasExistingUI);
+                    this.hideLoader();
+                    if (activeTargetId === 'predictor-tab' && this.predictorTab) {
+                        this.predictorTab.classList.remove('hidden');
+                    }
+                    return;
+                }
+                if (data.credentialsChanged || coursesData.credentialsChanged) {
+                    const credsPayload = data.credentialsChanged ? data : coursesData;
+                    await this._applyBlockBannerIfNeeded('predictor-container', credsPayload, hasExistingUI);
                     this.hideLoader();
                     if (activeTargetId === 'predictor-tab' && this.predictorTab) {
                         this.predictorTab.classList.remove('hidden');
@@ -785,14 +970,15 @@ export class DashboardController {
             }
         } catch (error) {
             console.error('Failed to load predictor data:', error);
-            const container = document.getElementById('predictor-container');
-            if (container) {
+            if (hasExistingUI) {
+                this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
+            } else if (predictorContainer) {
                 const isAr = (localStorage.getItem('ums_culture') || 'ar') === 'ar';
-                const errorMsg = error.message || (isAr 
-                    ? 'نظام UMS الرسمي غير متاح حالياً لعرض درجات أعمال السنة. يرجى المحاولة لاحقاً.' 
+                const errorMsg = error.message || (isAr
+                    ? 'نظام UMS الرسمي غير متاح حالياً لعرض درجات أعمال السنة. يرجى المحاولة لاحقاً.'
                     : 'The official UMS is currently down for this functionality. Please try again later.');
-                
-                container.innerHTML = `
+
+                predictorContainer.innerHTML = `
                     <div class="error-state-card" style="text-align: center; padding: 32px 24px; margin: 24px auto; max-width: 500px; background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 8px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
                         <div class="error-icon" style="font-size: 2.5rem; margin-bottom: 16px; color: #ef4444;">⚠️</div>
                         <p style="font-size: 0.95rem; color: #ef4444; line-height: 1.6; margin: 0 0 16px 0; font-weight: 500;">
@@ -819,6 +1005,7 @@ export class DashboardController {
     async loadAnalyticsData(force = false) {
         const activeLink = document.querySelector('.sidebar-link.active');
         const activeTargetId = activeLink ? activeLink.getAttribute('data-target') : '';
+        const analyticsContainer = document.getElementById('analytics-container');
 
         if (appState.cachedGPAData && appState.cachedMyAccount && !force) {
             import('../components/AnalyticsRenderer.js').then(module => {
@@ -831,7 +1018,17 @@ export class DashboardController {
             return;
         }
 
-        this.showLoader();
+        const hasExistingUI = Boolean(
+            force &&
+            appState.cachedGPAData &&
+            appState.cachedMyAccount &&
+            analyticsContainer &&
+            analyticsContainer.children.length > 0
+        );
+
+        if (!hasExistingUI) {
+            this.showLoader();
+        }
         const navRevalidateBtn = document.getElementById('nav-revalidate-btn');
         if (force && navRevalidateBtn) {
             navRevalidateBtn.classList.add('spinning');
@@ -839,9 +1036,16 @@ export class DashboardController {
         }
 
         try {
+            const prevGPA = appState.cachedGPAData;
+            const prevAccount = appState.cachedMyAccount;
+
             // Ensure GPA is loaded since analytics heavily rely on it
             if (!appState.cachedGPAData || force) {
-                await this.loadGPA(force);
+                try {
+                    await this.loadGPA(force);
+                } catch (gpaErr) {
+                    if (!appState.cachedGPAData) throw gpaErr;
+                }
             }
 
             // Fetch My Account Info
@@ -849,15 +1053,29 @@ export class DashboardController {
             const accountData = await accountRes.json();
 
             if (accountData.success) {
-                appState.cachedMyAccount = accountData.data;
+                const accountChanged = !this._isSameContent(prevAccount, accountData.data);
+                const gpaChanged = !this._isSameContent(prevGPA, appState.cachedGPAData);
+
+                if (accountChanged || !prevAccount) {
+                    appState.cachedMyAccount = accountData.data;
+                }
                 appState.myAccountCacheTime = accountData.updatedAt;
 
-                import('../components/AnalyticsRenderer.js').then(module => {
+                if (!hasExistingUI || accountChanged || gpaChanged) {
+                    const module = await import('../components/AnalyticsRenderer.js');
                     module.renderAnalytics('analytics-container', appState.cachedGPAData, appState.cachedMyAccount);
-                });
+                }
+                await this._applyBlockBannerIfNeeded('analytics-container', accountData.data, Boolean(appState.cachedGPAData));
 
                 if (activeTargetId === 'analytics-tab') {
                     this.updateNavCacheInfo(appState.myAccountCacheTime, () => this.loadAnalyticsData(true));
+                    if (force) {
+                        if (accountData.fallback) {
+                            this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        } else if (!accountData.credentialsChanged && !accountData.passwordResetRequired) {
+                            this.showToast(accountChanged || gpaChanged ? 'تم تحديث البيانات بنجاح' : 'البيانات محدثة بالفعل', accountChanged || gpaChanged ? 'success' : 'info');
+                        }
+                    }
                 }
 
                 this.hideLoader();
@@ -866,7 +1084,15 @@ export class DashboardController {
                 }
             } else {
                 if (accountData.passwordResetRequired) {
-                    await this._applyBlockBannerIfNeeded('analytics-container', accountData, false);
+                    await this._applyBlockBannerIfNeeded('analytics-container', accountData, hasExistingUI);
+                    this.hideLoader();
+                    if (activeTargetId === 'analytics-tab' && this.analyticsTab) {
+                        this.analyticsTab.classList.remove('hidden');
+                    }
+                    return;
+                }
+                if (accountData.credentialsChanged) {
+                    await this._applyBlockBannerIfNeeded('analytics-container', accountData, hasExistingUI);
                     this.hideLoader();
                     if (activeTargetId === 'analytics-tab' && this.analyticsTab) {
                         this.analyticsTab.classList.remove('hidden');
@@ -881,9 +1107,10 @@ export class DashboardController {
             }
         } catch (error) {
             console.error('Failed to load analytics data:', error);
-            const container = document.getElementById('analytics-container');
-            if (container) {
-                container.innerHTML = `<div class="error-state">حدث خطأ أثناء تحميل البيانات: ${error.message}</div>`;
+            if (hasExistingUI) {
+                this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
+            } else if (analyticsContainer) {
+                analyticsContainer.innerHTML = `<div class="error-state">حدث خطأ أثناء تحميل البيانات: ${error.message}</div>`;
             }
             this.hideLoader();
         } finally {
@@ -900,6 +1127,7 @@ export class DashboardController {
     async loadYearWorkGrades(yearId, force = false) {
         const activeLink = document.querySelector('.sidebar-link.active');
         const activeTargetId = activeLink ? activeLink.getAttribute('data-target') : '';
+        const gradesContainer = document.getElementById('grades-container');
 
         if (appState.cachedYearWorkData.has(yearId) && !force) {
             const cached = appState.cachedYearWorkData.get(yearId);
@@ -933,7 +1161,19 @@ export class DashboardController {
             return;
         }
 
-        this.showLoader();
+        const prevCached = appState.cachedYearWorkData.get(yearId);
+        const hasExistingUI = Boolean(
+            force &&
+            prevCached &&
+            Array.isArray(prevCached.data?.terms) &&
+            prevCached.data.terms.length > 0 &&
+            gradesContainer &&
+            gradesContainer.children.length > 0
+        );
+
+        if (!hasExistingUI) {
+            this.showLoader();
+        }
         const navRevalidateBtn = document.getElementById('nav-revalidate-btn');
         if (force && navRevalidateBtn) {
             navRevalidateBtn.classList.add('spinning');
@@ -944,13 +1184,17 @@ export class DashboardController {
             const data = await response.json();
 
             if (data.success) {
-                const prevCached = appState.cachedYearWorkData.get(yearId);
                 if ((!Array.isArray(data.data?.terms) || data.data.terms.length === 0) && Array.isArray(prevCached?.data?.terms) && prevCached.data.terms.length > 0) {
                     data.data.terms = prevCached.data.terms;
                 }
 
                 const hasCachedTerms = Array.isArray(data.data?.terms) && data.data.terms.length > 0;
-                const isBlocked = Boolean(data.data?.blockedByQuestionnaires || data.data?.blockedByPayment);
+                const isBlocked = Boolean(
+                    data.data?.blockedByQuestionnaires ||
+                    data.data?.blockedByPayment ||
+                    data.data?.passwordResetRequired ||
+                    data.data?.credentialsChanged
+                );
 
                 if (isBlocked && !hasCachedTerms) {
                     await this._applyBlockBannerIfNeeded('grades-container', data.data, false);
@@ -961,27 +1205,34 @@ export class DashboardController {
                     return;
                 }
 
-                appState.cachedYearWorkData.set(yearId, { data: data.data, updatedAt: data.updatedAt });
+                const contentChanged = !this._isSameContent(prevCached?.data, data.data);
+                const mergedData = contentChanged || !prevCached ? data.data : { ...prevCached.data, ...data.data };
+                appState.cachedYearWorkData.set(yearId, { data: mergedData, updatedAt: data.updatedAt });
 
-                renderYearWorkGrades(
-                    'grades-container',
-                    data.data,
-                    (name) => this.searchController.openSubjectByName(name)
-                );
+                if (!hasExistingUI || contentChanged) {
+                    renderYearWorkGrades(
+                        'grades-container',
+                        mergedData,
+                        (name) => this.searchController.openSubjectByName(name)
+                    );
+                }
                 await this._applyBlockBannerIfNeeded('grades-container', data.data, hasCachedTerms);
 
                 if (yearId === '') {
-                    appState.currentYearWorkGrades = data.data;
+                    appState.currentYearWorkGrades = mergedData;
                     appState.currentYearWorkCacheTime = data.updatedAt;
                     if (appState.cachedCurrentCourses) {
-                        renderPredictor('predictor-container', appState.currentYearWorkGrades, appState.cachedCurrentCourses);
-                        await this._applyBlockBannerIfNeeded('predictor-container', appState.currentYearWorkGrades, hasCachedTerms);
+                        const predEl = document.getElementById('predictor-container');
+                        if (contentChanged || !predEl || predEl.children.length === 0) {
+                            renderPredictor('predictor-container', appState.currentYearWorkGrades, appState.cachedCurrentCourses);
+                        }
+                        await this._applyBlockBannerIfNeeded('predictor-container', data.data, hasCachedTerms);
                     }
                 }
 
                 const ywYearLabel = this.resolveYearLabel(yearId);
-                if (ywYearLabel) {
-                    this.searchService.addYearWorkData(ywYearLabel, data.data);
+                if (ywYearLabel && (contentChanged || !prevCached)) {
+                    this.searchService.addYearWorkData(ywYearLabel, mergedData);
                     appState.attemptedYearWorkYears.add(ywYearLabel);
                 }
                 if (yearId === '' && ywYearLabel) {
@@ -991,6 +1242,13 @@ export class DashboardController {
                 appState.yearWorkCacheTime = data.updatedAt;
                 if (activeTargetId === 'year-work-tab') {
                     this.updateNavCacheInfo(appState.yearWorkCacheTime, () => this.loadYearWorkGrades(yearId, true));
+                    if (force) {
+                        if (data.fallback) {
+                            this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        } else if (!isBlocked) {
+                            this.showToast(contentChanged ? 'تم تحديث البيانات بنجاح' : 'البيانات محدثة بالفعل', contentChanged ? 'success' : 'info');
+                        }
+                    }
                 }
 
                 this.checkAndUnlockSearch();
@@ -1000,7 +1258,15 @@ export class DashboardController {
                 }
             } else {
                 if (data.passwordResetRequired) {
-                    await this._applyBlockBannerIfNeeded('grades-container', data, false);
+                    await this._applyBlockBannerIfNeeded('grades-container', data, hasExistingUI);
+                    this.hideLoader();
+                    if (activeTargetId === 'year-work-tab' && this.yearWorkTab) {
+                        this.yearWorkTab.classList.remove('hidden');
+                    }
+                    return;
+                }
+                if (data.credentialsChanged) {
+                    await this._applyBlockBannerIfNeeded('grades-container', data, hasExistingUI);
                     this.hideLoader();
                     if (activeTargetId === 'year-work-tab' && this.yearWorkTab) {
                         this.yearWorkTab.classList.remove('hidden');
@@ -1009,7 +1275,7 @@ export class DashboardController {
                 }
                 if (response.status === 401 || response.status === 403) {
                     if (this.logoutCallback) this.logoutCallback();
-                } else if (this._isSummerBreak()) {
+                } else if (this._isSummerBreak() && !hasExistingUI) {
                     // During summer break, show friendly banner instead of error
                     this.yearWorkSummerBreak = true;
                     renderSummerBreak('grades-container');
@@ -1023,14 +1289,21 @@ export class DashboardController {
             }
         } catch (error) {
             console.error('Failed to load year work grades:', error);
-            const container = document.getElementById('grades-container');
-            if (container) {
+            if (hasExistingUI) {
+                this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                this.hideLoader();
+                if (activeTargetId === 'year-work-tab' && this.yearWorkTab) {
+                    this.yearWorkTab.classList.remove('hidden');
+                }
+                return;
+            }
+            if (gradesContainer) {
                 const isAr = (localStorage.getItem('ums_culture') || 'ar') === 'ar';
-                const errorMsg = error.message || (isAr 
-                    ? 'نظام UMS الرسمي غير متاح حالياً لعرض درجات أعمال السنة. يرجى المحاولة لاحقاً.' 
+                const errorMsg = error.message || (isAr
+                    ? 'نظام UMS الرسمي غير متاح حالياً لعرض درجات أعمال السنة. يرجى المحاولة لاحقاً.'
                     : 'The official UMS is currently down for this functionality. Please try again later.');
-                
-                container.innerHTML = `
+
+                gradesContainer.innerHTML = `
                     <div class="error-state-card" style="text-align: center; padding: 32px 24px; margin: 24px auto; max-width: 500px; background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 8px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
                         <div class="error-icon" style="font-size: 2.5rem; margin-bottom: 16px; color: #ef4444;">⚠️</div>
                         <p style="font-size: 0.95rem; color: #ef4444; line-height: 1.6; margin: 0 0 16px 0; font-weight: 500;">
@@ -1058,6 +1331,7 @@ export class DashboardController {
     async loadGPA(force = false) {
         const activeLink = document.querySelector('.sidebar-link.active');
         const activeTargetId = activeLink ? activeLink.getAttribute('data-target') : '';
+        const gpaContainer = document.getElementById('gpa-container');
 
         if (appState.cachedGPAData && !force) {
             const hasCachedYears = Array.isArray(appState.cachedGPAData?.years) && appState.cachedGPAData.years.length > 0;
@@ -1075,7 +1349,19 @@ export class DashboardController {
             return;
         }
 
-        this.showLoader();
+        const prevGPA = appState.cachedGPAData;
+        const hasExistingUI = Boolean(
+            force &&
+            prevGPA &&
+            Array.isArray(prevGPA.years) &&
+            prevGPA.years.length > 0 &&
+            gpaContainer &&
+            gpaContainer.children.length > 0
+        );
+
+        if (!hasExistingUI) {
+            this.showLoader();
+        }
         const navRevalidateBtn = document.getElementById('nav-revalidate-btn');
         if (force && navRevalidateBtn) {
             navRevalidateBtn.classList.add('spinning');
@@ -1086,12 +1372,17 @@ export class DashboardController {
             const data = await response.json();
 
             if (data.success) {
-                if ((!Array.isArray(data.data?.years) || data.data.years.length === 0) && Array.isArray(appState.cachedGPAData?.years) && appState.cachedGPAData.years.length > 0) {
-                    data.data.years = appState.cachedGPAData.years;
+                if ((!Array.isArray(data.data?.years) || data.data.years.length === 0) && Array.isArray(prevGPA?.years) && prevGPA.years.length > 0) {
+                    data.data.years = prevGPA.years;
                 }
 
                 const hasCachedYears = Array.isArray(data.data?.years) && data.data.years.length > 0;
-                const isBlocked = Boolean(data.data?.blockedByQuestionnaires || data.data?.blockedByPayment);
+                const isBlocked = Boolean(
+                    data.data?.blockedByQuestionnaires ||
+                    data.data?.blockedByPayment ||
+                    data.data?.passwordResetRequired ||
+                    data.data?.credentialsChanged
+                );
 
                 if (isBlocked && !hasCachedYears) {
                     await this._applyBlockBannerIfNeeded('gpa-container', data.data, false);
@@ -1102,17 +1393,32 @@ export class DashboardController {
                     return;
                 }
 
-                appState.cachedGPAData = data.data;
-                renderGPA(
-                    'gpa-container',
-                    data.data,
-                    (name) => this.searchController.openSubjectByName(name)
-                );
+                const contentChanged = !this._isSameContent(prevGPA, data.data);
+                const mergedGPA = contentChanged || !prevGPA ? data.data : { ...prevGPA, ...data.data };
+                appState.cachedGPAData = mergedGPA;
+
+                if (!hasExistingUI || contentChanged) {
+                    renderGPA(
+                        'gpa-container',
+                        mergedGPA,
+                        (name) => this.searchController.openSubjectByName(name)
+                    );
+                }
                 await this._applyBlockBannerIfNeeded('gpa-container', data.data, hasCachedYears);
-                this.searchService.setGPAData(data.data);
+
+                if (contentChanged || !prevGPA) {
+                    this.searchService.setGPAData(mergedGPA);
+                }
                 appState.gpaCacheTime = data.updatedAt;
                 if (activeTargetId === 'gpa-tab') {
                     this.updateNavCacheInfo(appState.gpaCacheTime, () => this.loadGPA(true));
+                    if (force) {
+                        if (data.fallback) {
+                            this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        } else if (!isBlocked) {
+                            this.showToast(contentChanged ? 'تم تحديث السجل الأكاديمي بنجاح' : 'السجل الأكاديمي محدث بالفعل', contentChanged ? 'success' : 'info');
+                        }
+                    }
                 }
                 this.checkAndUnlockSearch();
                 this.hideLoader();
@@ -1121,7 +1427,15 @@ export class DashboardController {
                 }
             } else {
                 if (data.passwordResetRequired) {
-                    await this._applyBlockBannerIfNeeded('gpa-container', data, false);
+                    await this._applyBlockBannerIfNeeded('gpa-container', data, hasExistingUI);
+                    this.hideLoader();
+                    if (activeTargetId === 'gpa-tab' && this.gpaTab) {
+                        this.gpaTab.classList.remove('hidden');
+                    }
+                    return;
+                }
+                if (data.credentialsChanged) {
+                    await this._applyBlockBannerIfNeeded('gpa-container', data, hasExistingUI);
                     this.hideLoader();
                     if (activeTargetId === 'gpa-tab' && this.gpaTab) {
                         this.gpaTab.classList.remove('hidden');
@@ -1134,6 +1448,17 @@ export class DashboardController {
                     throw new Error(data.error);
                 }
             }
+        } catch (error) {
+            console.error('Failed to load GPA:', error);
+            if (hasExistingUI) {
+                this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                this.hideLoader();
+                if (activeTargetId === 'gpa-tab' && this.gpaTab) {
+                    this.gpaTab.classList.remove('hidden');
+                }
+                return;
+            }
+            throw error;
         } finally {
             if (navRevalidateBtn) {
                 navRevalidateBtn.classList.remove('spinning');

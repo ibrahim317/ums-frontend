@@ -863,4 +863,41 @@ body.dark-mode .password-reset-success {
     }
 }
 
+/* Non-destructive Refresh Toast */
+.dashboard-toast {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--text-primary);
+    color: var(--bg-color);
+    padding: 10px 18px;
+    border-radius: 999px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2);
+    z-index: 1200;
+    max-width: calc(100vw - 32px);
+    text-align: center;
+    pointer-events: none;
+    transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.dashboard-toast.toast-warning {
+    background: #B45309;
+    color: #FFFFFF;
+}
+
+.dashboard-toast.toast-success {
+    background: #15803D;
+    color: #FFFFFF;
+}
+
+@media (max-width: 768px) {
+    .dashboard-toast {
+        bottom: 78px;
+    }
+}
+
+
 

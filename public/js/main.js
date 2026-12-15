@@ -13,6 +13,7 @@ import { SavedAccountsController } from './controllers/SavedAccountsController.j
 import { AuthController } from './controllers/AuthController.js';
 import { DashboardController } from './controllers/DashboardController.js';
 import { PasswordResetController } from './controllers/PasswordResetController.js';
+import { UpdateCredentialsController } from './controllers/UpdateCredentialsController.js';
 import { Dialog } from './utils/Dialog.js';
 
 /**
@@ -75,8 +76,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const searchController = getSearchControllerInstance();
     const searchService = getSearchServiceInstance();
 
-    // 4. Instantiate Auth, Password Reset & Dashboard Controllers
+    // 4. Instantiate Auth, Password Reset, Update Credentials & Dashboard Controllers
     const passwordResetController = new PasswordResetController();
+    const updateCredentialsController = new UpdateCredentialsController();
 
     const authController = new AuthController(
         savedAccountsController,
@@ -96,11 +98,13 @@ document.addEventListener('DOMContentLoaded', () => {
         updaterService,
         () => authController.performLogout(),
         searchController,
-        passwordResetController
+        passwordResetController,
+        updateCredentialsController
     );
 
     // 5. Initialize event listeners inside controllers
     passwordResetController.init();
+    updateCredentialsController.init();
     authController.init();
     dashboardController.init();
 

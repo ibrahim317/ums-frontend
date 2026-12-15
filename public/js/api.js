@@ -49,6 +49,36 @@ const createPasswordResetResponse = (error) => {
     );
 };
 
+const createCredentialsChangedResponse = (error) => {
+    return createFetchLikeResponse(
+        428,
+        false,
+        null,
+        error?.message || 'يبدو أن كلمة مرور حسابك في نظام UMS قد تغيّرت. يرجى إدخال كلمة المرور الجديدة لتحديث بياناتك.',
+        null,
+        {
+            credentialsChanged: true,
+            username: error?.username || ''
+        }
+    );
+};
+
+const extractResultMeta = (result) => {
+    const meta = {};
+    if (result?.cached !== undefined) meta.cached = result.cached;
+    if (result?.changed !== undefined) meta.changed = result.changed;
+    if (result?.fallback) meta.fallback = true;
+    if (result?.passwordResetRequired) {
+        meta.passwordResetRequired = true;
+        meta.resetInfo = result.resetInfo || {};
+    }
+    if (result?.credentialsChanged) {
+        meta.credentialsChanged = true;
+        meta.username = result.username || '';
+    }
+    return meta;
+};
+
 /**
  * Authenticates user credentials.
  */
@@ -100,10 +130,10 @@ export const resetPasswordAPI = async ({ resetSessionId = null, newPassword, con
 /**
  * Fetches student academic years.
  */
-export const fetchAcademicYears = async () => {
+export const fetchAcademicYears = async (force = false) => {
     if (isCapacitor) {
         try {
-            return await umsService.getAcademicYears();
+            return await umsService.getAcademicYears(force);
         } catch (error) {
             if (error?.code === 'PASSWORD_RESET_REQUIRED') {
                 return {
@@ -113,12 +143,21 @@ export const fetchAcademicYears = async () => {
                     error: error.message
                 };
             }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return {
+                    success: false,
+                    credentialsChanged: true,
+                    username: error.username || '',
+                    error: error.message
+                };
+            }
             console.error('API Fetch Academic Years Error:', error);
             return { success: false, error: error.message || 'فشل في جلب الأعوام الأكاديمية.' };
         }
     } else {
         // Desktop binary (.exe/.elf) fallback
-        const response = await fetch('/api/academic-years', { headers: getBrowserHeaders() });
+        const url = `/api/academic-years${force ? '?force=true' : ''}`;
+        const response = await fetch(url, { headers: getBrowserHeaders() });
         return response.json();
     }
 };
@@ -130,19 +169,13 @@ export const fetchYearWorkGrades = async (yearId, force = false) => {
     if (isCapacitor) {
         try {
             const result = await umsService.getYearWorkGrades(yearId, force);
-            return createFetchLikeResponse(
-                200,
-                true,
-                result.data,
-                null,
-                result.updatedAt,
-                result.passwordResetRequired
-                    ? { passwordResetRequired: true, resetInfo: result.resetInfo || {} }
-                    : {}
-            );
+            return createFetchLikeResponse(200, true, result.data, null, result.updatedAt, extractResultMeta(result));
         } catch (error) {
             if (error?.code === 'PASSWORD_RESET_REQUIRED') {
                 return createPasswordResetResponse(error);
+            }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return createCredentialsChangedResponse(error);
             }
             console.error('API Fetch Year Work Grades Error:', error);
             const errMsg = error?.message || (typeof error === 'string' ? error : '') || 'فشل في جلب درجات أعمال السنة.';
@@ -171,19 +204,13 @@ export const fetchGPA = async (force = false) => {
     if (isCapacitor) {
         try {
             const result = await umsService.getGPA(force);
-            return createFetchLikeResponse(
-                200,
-                true,
-                result.data,
-                null,
-                result.updatedAt,
-                result.passwordResetRequired
-                    ? { passwordResetRequired: true, resetInfo: result.resetInfo || {} }
-                    : {}
-            );
+            return createFetchLikeResponse(200, true, result.data, null, result.updatedAt, extractResultMeta(result));
         } catch (error) {
             if (error?.code === 'PASSWORD_RESET_REQUIRED') {
                 return createPasswordResetResponse(error);
+            }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return createCredentialsChangedResponse(error);
             }
             console.error('API Fetch GPA Error:', error);
             const errMsg = error?.message || (typeof error === 'string' ? error : '') || 'فشل في جلب السجل الأكاديمي.';
@@ -209,10 +236,13 @@ export const fetchCurrentCourses = async (force = false) => {
     if (isCapacitor) {
         try {
             const result = await umsService.getCurrentCourses(force);
-            return createFetchLikeResponse(200, true, result.data, null, result.updatedAt);
+            return createFetchLikeResponse(200, true, result.data, null, result.updatedAt, extractResultMeta(result));
         } catch (error) {
             if (error?.code === 'PASSWORD_RESET_REQUIRED') {
                 return createPasswordResetResponse(error);
+            }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return createCredentialsChangedResponse(error);
             }
             console.error('API Fetch Current Courses Error:', error);
             const errMsg = error?.message || (typeof error === 'string' ? error : '') || 'فشل في جلب المقررات الحالية.';
@@ -238,10 +268,13 @@ export const fetchMyAccountInfo = async (force = false) => {
     if (isCapacitor) {
         try {
             const result = await umsService.getMyAccountInfo(force);
-            return createFetchLikeResponse(200, true, result.data, null, result.updatedAt);
+            return createFetchLikeResponse(200, true, result.data, null, result.updatedAt, extractResultMeta(result));
         } catch (error) {
             if (error?.code === 'PASSWORD_RESET_REQUIRED') {
                 return createPasswordResetResponse(error);
+            }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return createCredentialsChangedResponse(error);
             }
             console.error('API Fetch My Account Error:', error);
             const errMsg = error?.message || (typeof error === 'string' ? error : '') || 'فشل في جلب بيانات الحساب.';
@@ -271,6 +304,9 @@ export const fetchQuestionnaires = async () => {
             if (error?.code === 'PASSWORD_RESET_REQUIRED') {
                 return createPasswordResetResponse(error);
             }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return createCredentialsChangedResponse(error);
+            }
             console.error('API Fetch Questionnaires Error:', error);
             const errMsg = error?.message || 'فشل في جلب الاستبيانات.';
             const isAuthError = errMsg.includes('credentials not found') || errMsg.includes('again');
@@ -292,6 +328,9 @@ export const fetchQuestionnaireForm = async (urlOrId) => {
         } catch (error) {
             if (error?.code === 'PASSWORD_RESET_REQUIRED') {
                 return createPasswordResetResponse(error);
+            }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return createCredentialsChangedResponse(error);
             }
             console.error('API Fetch Questionnaire Form Error:', error);
             const errMsg = error?.message || 'فشل في جلب تفاصيل الاستبيان.';
@@ -315,6 +354,9 @@ export const submitQuestionnaireAPI = async (payload) => {
         } catch (error) {
             if (error?.code === 'PASSWORD_RESET_REQUIRED') {
                 return createPasswordResetResponse(error);
+            }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return createCredentialsChangedResponse(error);
             }
             console.error('API Submit Questionnaire Error:', error);
             const errMsg = error?.message || 'فشل في إرسال الاستبيان.';

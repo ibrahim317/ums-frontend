@@ -975,3 +975,63 @@ export const renderPasswordResetBlock = (containerId, options = {}) => {
         openBtn.addEventListener('click', () => onOpenReset());
     }
 };
+
+/**
+ * Renders the credentials-changed banner inside a grades/GPA/predictor container
+ * when the student changed their password on the official UMS site.
+ * Preserves cached data below and lets the student update their password inline.
+ */
+export const renderCredentialsChangedBlock = (containerId, options = {}) => {
+    const { onOpenUpdate, hasCachedData = false } = options;
+    const container = getBlockHost(containerId, hasCachedData);
+    if (!container) return;
+
+    container.innerHTML = '';
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'questionnaire-block-wrapper';
+
+    const banner = document.createElement('div');
+    banner.className = 'questionnaire-alert-card';
+    banner.innerHTML = `
+        <div class="questionnaire-alert-header">
+            <div class="questionnaire-alert-icon">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
+                </svg>
+            </div>
+            <div class="questionnaire-alert-text">
+                <h3>${hasCachedData ? 'تحديث البيانات متوقف (تغيّرت كلمة المرور في UMS)' : 'تغيّرت كلمة مرور حسابك في نظام UMS'}</h3>
+                <p>${hasCachedData
+                    ? 'يتم عرض آخر بيانات محفوظة لديك بالأسفل. يبدو أنك قمت بتغيير كلمة المرور على موقع UMS الرسمي — أدخل كلمة المرور الجديدة لتحديث بياناتك دون فقدان درجاتك المحفوظة.'
+                    : 'يبدو أن كلمة مرور حسابك في نظام UMS الرسمي قد تغيّرت. يرجى إدخال كلمة المرور الجديدة للمتابعة.'}</p>
+            </div>
+        </div>
+        <div class="questionnaire-alert-actions" style="gap: 10px; flex-wrap: wrap;">
+            <button type="button" class="primary-btn sm-btn" id="${containerId}-open-update-creds-btn" style="width: auto; padding: 10px 18px;">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                </svg>
+                <span>تحديث كلمة المرور الآن</span>
+            </button>
+        </div>
+    `;
+
+    wrapper.appendChild(banner);
+    container.appendChild(wrapper);
+
+    const openBtn = document.getElementById(`${containerId}-open-update-creds-btn`);
+    if (openBtn && typeof onOpenUpdate === 'function') {
+        openBtn.addEventListener('click', () => onOpenUpdate());
+    }
+};
+
+/**
+ * Removes any prepended block host banner from a container without touching cached grades below.
+ */
+export const clearBlockBanner = (containerId) => {
+    const host = document.getElementById(`${containerId}-block-host`);
+    if (host) {
+        host.remove();
+    }
+};

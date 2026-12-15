@@ -308,25 +308,148 @@ const getCulturedCookies = (cookies, lang) => {
     return `${cleaned}; Culture=${lang}`;
 };
 
+const safeParseJson = (str) => {
+    if (!str) return null;
+    try {
+        return JSON.parse(str);
+    } catch (e) {
+        return null;
+    }
+};
+
+const isMeaningfulAcademicYears = (d) => Array.isArray(d) && d.length > 0;
+const isMeaningfulYearWork = (d) => Array.isArray(d?.terms) && d.terms.length > 0;
+const isMeaningfulGPA = (d) => Array.isArray(d?.years) && d.years.length > 0;
+const isMeaningfulCourses = (d) => Array.isArray(d?.courses) && d.courses.length > 0;
+const isMeaningfulMyAccount = (d) => Boolean(d && d.levelText);
+
+/**
+ * Updates SQLite cache only when fresh data is meaningful (never replacing valid cached
+ * data with empty results) and detects whether content actually changed (diff).
+ */
+const safeUpsertCache = (cacheKey, username, freshData, existingRecord, isMeaningfulFn) => {
+    const existingData = safeParseJson(existingRecord?.data);
+    const hasExisting = existingData !== null && isMeaningfulFn(existingData);
+    const hasFresh = isMeaningfulFn(freshData);
+
+    if (!hasFresh && hasExisting) {
+        return {
+            data: existingData,
+            changed: false,
+            updatedAt: existingRecord.updated_at,
+            cached: true
+        };
+    }
+
+    const freshSerialized = JSON.stringify(freshData);
+    const existingSerialized = hasExisting ? JSON.stringify(existingData) : null;
+    const changed = !existingRecord || freshSerialized !== existingSerialized;
+
+    if (changed) {
+        db.prepare(`
+            INSERT INTO cache (cache_key, username, data, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(cache_key) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP
+        `).run(cacheKey, username, freshSerialized);
+    } else {
+        db.prepare('UPDATE cache SET updated_at = CURRENT_TIMESTAMP WHERE cache_key = ?').run(cacheKey);
+    }
+
+    const updatedRecord = db.prepare('SELECT updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+    return {
+        data: changed ? freshData : existingData,
+        changed,
+        updatedAt: updatedRecord?.updated_at || new Date().toISOString(),
+        cached: false
+    };
+};
+
+const safeUpsertAcademicYearsCache = (cacheKey, freshData, existingRecord) => {
+    const existingData = safeParseJson(existingRecord?.data);
+    const hasExisting = isMeaningfulAcademicYears(existingData);
+    const hasFresh = isMeaningfulAcademicYears(freshData);
+
+    if (!hasFresh && hasExisting) {
+        return {
+            data: existingData,
+            changed: false,
+            updatedAt: existingRecord.updated_at,
+            cached: true
+        };
+    }
+
+    const freshSerialized = JSON.stringify(freshData);
+    const existingSerialized = hasExisting ? JSON.stringify(existingData) : null;
+    const changed = !existingRecord || freshSerialized !== existingSerialized;
+
+    if (changed) {
+        db.prepare(`
+            INSERT INTO academic_years_cache (username, data, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(username) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP
+        `).run(cacheKey, freshSerialized);
+    } else {
+        db.prepare('UPDATE academic_years_cache SET updated_at = CURRENT_TIMESTAMP WHERE username = ?').run(cacheKey);
+    }
+
+    return {
+        data: changed ? freshData : existingData,
+        changed,
+        cached: false
+    };
+};
+
+const buildCredentialsChangedResponse = (res, username, cacheRecord, isMeaningfulFn) => {
+    sessionCookiesMap.delete(username);
+    const payload = {
+        credentialsChanged: true,
+        username
+    };
+    const parsedCache = safeParseJson(cacheRecord?.data);
+    if (parsedCache && isMeaningfulFn && isMeaningfulFn(parsedCache)) {
+        if (Array.isArray(parsedCache)) {
+            return res.json({
+                success: true,
+                data: parsedCache,
+                cached: true,
+                updatedAt: cacheRecord.updated_at,
+                ...payload
+            });
+        }
+        return res.json({
+            success: true,
+            data: { ...parsedCache, ...payload },
+            cached: true,
+            updatedAt: cacheRecord.updated_at,
+            ...payload
+        });
+    }
+    return res.status(428).json({
+        success: false,
+        ...payload,
+        error: 'يبدو أن كلمة مرور حسابك في نظام UMS قد تغيّرت. يرجى إدخال كلمة المرور الجديدة لتحديث بياناتك.'
+    });
+};
+
 // --- ACADEMIC YEARS ENDPOINT ---
 app.get('/api/academic-years', authenticateToken, async (req, res) => {
     const username = req.user.username;
     const lang = req.headers['x-culture'] || 'ar';
     const cacheKey = `${username}_${lang}`;
+    const force = req.query.force === 'true';
+
+    let cacheRecord = db.prepare('SELECT data, updated_at FROM academic_years_cache WHERE username = ?').get(cacheKey);
+
+    // Backward compatibility for Arabic
+    if (!cacheRecord && lang === 'ar') {
+        cacheRecord = db.prepare('SELECT data, updated_at FROM academic_years_cache WHERE username = ?').get(username);
+        if (cacheRecord) {
+            db.prepare('INSERT OR IGNORE INTO academic_years_cache (username, data, updated_at) VALUES (?, ?, ?)').run(cacheKey, cacheRecord.data, cacheRecord.updated_at);
+        }
+    }
 
     try {
-        let cacheRecord = db.prepare('SELECT data, updated_at FROM academic_years_cache WHERE username = ?').get(cacheKey);
-        
-        // Backward compatibility for Arabic
-        if (!cacheRecord && lang === 'ar') {
-            cacheRecord = db.prepare('SELECT data, updated_at FROM academic_years_cache WHERE username = ?').get(username);
-            if (cacheRecord) {
-                // Migrate to new key
-                db.prepare('INSERT OR IGNORE INTO academic_years_cache (username, data, updated_at) VALUES (?, ?, ?)').run(cacheKey, cacheRecord.data, cacheRecord.updated_at);
-            }
-        }
-
-        if (cacheRecord) {
+        if (!force && cacheRecord) {
             const updatedAt = new Date(cacheRecord.updated_at + 'Z');
             const diffSeconds = (new Date() - updatedAt) / 1000;
 
@@ -341,23 +464,29 @@ app.get('/api/academic-years', authenticateToken, async (req, res) => {
         const culturedCookies = getCulturedCookies(cookies, lang);
         const yearsData = await gradesService.fetchAcademicYears(culturedCookies);
 
-        db.prepare(`
-            INSERT INTO academic_years_cache (username, data, updated_at) 
-            VALUES (?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(username) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP
-        `).run(cacheKey, JSON.stringify(yearsData));
-
-        res.json({ success: true, data: yearsData, cached: false });
+        const saved = safeUpsertAcademicYearsCache(cacheKey, yearsData, cacheRecord);
+        res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
             const payload = getPasswordResetPayloadForUser(error, username);
+            const parsed = safeParseJson(cacheRecord?.data);
+            if (isMeaningfulAcademicYears(parsed)) {
+                return res.json({ success: true, data: parsed, cached: true, ...payload });
+            }
             return res.status(428).json({
                 success: false,
                 ...payload,
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
         }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulAcademicYears);
+        }
         console.error(`Error fetching academic years for ${cacheKey}:`, error.message);
+        const parsed = safeParseJson(cacheRecord?.data);
+        if (isMeaningfulAcademicYears(parsed)) {
+            return res.json({ success: true, data: parsed, cached: true, fallback: true });
+        }
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve academic years.' });
     }
 });
@@ -412,15 +541,9 @@ app.get('/api/grades/year-work', authenticateToken, async (req, res) => {
             return res.json({ success: true, data: gradesData, cached: false, updatedAt: new Date().toISOString() });
         }
 
-        db.prepare(`
-            INSERT INTO cache (cache_key, username, data, updated_at) 
-            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(cache_key) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP
-        `).run(cacheKey, username, JSON.stringify(gradesData));
+        const saved = safeUpsertCache(cacheKey, username, gradesData, cacheRecord, isMeaningfulYearWork);
 
-        const updatedRecord = db.prepare('SELECT updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
-
-        res.json({ success: true, data: gradesData, cached: false, updatedAt: updatedRecord.updated_at });
+        res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
             const payload = getPasswordResetPayloadForUser(error, username);
@@ -447,6 +570,13 @@ app.get('/api/grades/year-work', authenticateToken, async (req, res) => {
                 ...payload,
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
+        }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+            if (!cacheRecord && lang === 'ar') {
+                cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
+            }
+            return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulYearWork);
         }
         console.error(`Error fetching year work grades for ${username}:`, error.message);
         
@@ -524,15 +654,9 @@ app.get('/api/grades/gpa', authenticateToken, async (req, res) => {
             return res.json({ success: true, data: gpaData, cached: false, updatedAt: new Date().toISOString() });
         }
 
-        db.prepare(`
-            INSERT INTO cache (cache_key, username, data, updated_at) 
-            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(cache_key) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP
-        `).run(cacheKey, username, JSON.stringify(gpaData));
+        const saved = safeUpsertCache(cacheKey, username, gpaData, cacheRecord, isMeaningfulGPA);
 
-        const updatedRecord = db.prepare('SELECT updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
-
-        res.json({ success: true, data: gpaData, cached: false, updatedAt: updatedRecord.updated_at });
+        res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
             const payload = getPasswordResetPayloadForUser(error, username);
@@ -559,6 +683,13 @@ app.get('/api/grades/gpa', authenticateToken, async (req, res) => {
                 ...payload,
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
+        }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+            if (!cacheRecord && lang === 'ar') {
+                cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
+            }
+            return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulGPA);
         }
         console.error(`Error fetching GPA for ${username}:`, error.message);
 
@@ -587,21 +718,18 @@ app.get('/api/grades/current-courses', authenticateToken, async (req, res) => {
     const username = req.user.username;
     const lang = req.headers['x-culture'] || 'ar';
     const cacheKey = `${username}_currentcourses_${lang}`;
+    const cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
 
     try {
         const force = req.query.force === 'true';
 
-        if (!force) {
-            let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+        if (!force && cacheRecord) {
+            const updatedAt = new Date(cacheRecord.updated_at + 'Z');
+            const diffSeconds = (new Date() - updatedAt) / 1000;
 
-            if (cacheRecord) {
-                const updatedAt = new Date(cacheRecord.updated_at + 'Z');
-                const diffSeconds = (new Date() - updatedAt) / 1000;
-
-                if (diffSeconds < 60 * 60) { // 1 hour
-                    console.log(`Serving cached current courses for ${cacheKey}`);
-                    return res.json({ success: true, data: JSON.parse(cacheRecord.data), cached: true, updatedAt: cacheRecord.updated_at });
-                }
+            if (diffSeconds < 60 * 60) { // 1 hour
+                console.log(`Serving cached current courses for ${cacheKey}`);
+                return res.json({ success: true, data: JSON.parse(cacheRecord.data), cached: true, updatedAt: cacheRecord.updated_at });
             }
         }
 
@@ -610,25 +738,29 @@ app.get('/api/grades/current-courses', authenticateToken, async (req, res) => {
         const culturedCookies = getCulturedCookies(cookies, lang);
         const coursesData = await gradesService.fetchCurrentCourses(culturedCookies);
 
-        db.prepare(`
-            INSERT INTO cache (cache_key, username, data, updated_at) 
-            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(cache_key) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP
-        `).run(cacheKey, username, JSON.stringify(coursesData));
-
-        const updatedRecord = db.prepare('SELECT updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
-
-        res.json({ success: true, data: coursesData, cached: false, updatedAt: updatedRecord.updated_at });
+        const saved = safeUpsertCache(cacheKey, username, coursesData, cacheRecord, isMeaningfulCourses);
+        res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
             const payload = getPasswordResetPayloadForUser(error, username);
+            const parsed = safeParseJson(cacheRecord?.data);
+            if (isMeaningfulCourses(parsed)) {
+                return res.json({ success: true, data: { ...parsed, ...payload }, cached: true, updatedAt: cacheRecord.updated_at, ...payload });
+            }
             return res.status(428).json({
                 success: false,
                 ...payload,
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
         }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulCourses);
+        }
         console.error(`Error fetching current courses for ${username}:`, error.message);
+        const parsed = safeParseJson(cacheRecord?.data);
+        if (isMeaningfulCourses(parsed)) {
+            return res.json({ success: true, data: parsed, cached: true, fallback: true, updatedAt: cacheRecord.updated_at });
+        }
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve current courses.' });
     }
 });
@@ -638,20 +770,17 @@ app.get('/api/grades/my-account', authenticateToken, async (req, res) => {
     const username = req.user.username;
     const lang = req.headers['x-culture'] || 'ar';
     const cacheKey = `${username}_myaccount_${lang}`;
+    const cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
 
     try {
         const force = req.query.force === 'true';
 
-        if (!force) {
-            let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+        if (!force && cacheRecord) {
+            const updatedAt = new Date(cacheRecord.updated_at + 'Z');
+            const diffSeconds = (new Date() - updatedAt) / 1000;
 
-            if (cacheRecord) {
-                const updatedAt = new Date(cacheRecord.updated_at + 'Z');
-                const diffSeconds = (new Date() - updatedAt) / 1000;
-
-                if (diffSeconds < 24 * 60 * 60) { // 24 hours
-                    return res.json({ success: true, data: JSON.parse(cacheRecord.data), cached: true, updatedAt: cacheRecord.updated_at });
-                }
+            if (diffSeconds < 24 * 60 * 60) { // 24 hours
+                return res.json({ success: true, data: JSON.parse(cacheRecord.data), cached: true, updatedAt: cacheRecord.updated_at });
             }
         }
 
@@ -659,25 +788,29 @@ app.get('/api/grades/my-account', authenticateToken, async (req, res) => {
         const culturedCookies = getCulturedCookies(cookies, lang);
         const accountData = await gradesService.fetchMyAccountInfo(culturedCookies);
 
-        db.prepare(`
-            INSERT INTO cache (cache_key, username, data, updated_at) 
-            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(cache_key) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP
-        `).run(cacheKey, username, JSON.stringify(accountData));
-
-        const updatedRecord = db.prepare('SELECT updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
-
-        res.json({ success: true, data: accountData, cached: false, updatedAt: updatedRecord.updated_at });
+        const saved = safeUpsertCache(cacheKey, username, accountData, cacheRecord, isMeaningfulMyAccount);
+        res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
             const payload = getPasswordResetPayloadForUser(error, username);
+            const parsed = safeParseJson(cacheRecord?.data);
+            if (isMeaningfulMyAccount(parsed)) {
+                return res.json({ success: true, data: { ...parsed, ...payload }, cached: true, updatedAt: cacheRecord.updated_at, ...payload });
+            }
             return res.status(428).json({
                 success: false,
                 ...payload,
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
         }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulMyAccount);
+        }
         console.error(`Error fetching my account for ${username}:`, error.message);
+        const parsed = safeParseJson(cacheRecord?.data);
+        if (isMeaningfulMyAccount(parsed)) {
+            return res.json({ success: true, data: parsed, cached: true, fallback: true, updatedAt: cacheRecord.updated_at });
+        }
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve account info.' });
     }
 });
@@ -700,6 +833,9 @@ app.get('/api/questionnaires', authenticateToken, async (req, res) => {
                 ...payload,
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
+        }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            return buildCredentialsChangedResponse(res, username, null, null);
         }
         console.error(`Error fetching questionnaires for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve questionnaires.' });
@@ -733,6 +869,9 @@ app.get('/api/questionnaires/form', authenticateToken, async (req, res) => {
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
         }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            return buildCredentialsChangedResponse(res, username, null, null);
+        }
         console.error(`Error fetching questionnaire form for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve questionnaire form.' });
     }
@@ -748,10 +887,7 @@ app.post('/api/questionnaires/submit', authenticateToken, async (req, res) => {
         const result = await gradesService.submitQuestionnaire(culturedCookies, req.body);
 
         const isSuccess = Boolean(result && result.success);
-        if (isSuccess) {
-            // Clear any cached grades for this user so newly unlocked grades are fetched fresh
-            db.prepare('DELETE FROM cache WHERE username = ?').run(username);
-        }
+        // Do not wipe cached grades here; the subsequent forced refresh will update only what changed.
 
         res.json({
             success: isSuccess,
@@ -766,6 +902,9 @@ app.post('/api/questionnaires/submit', authenticateToken, async (req, res) => {
                 ...payload,
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
+        }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            return buildCredentialsChangedResponse(res, username, null, null);
         }
         console.error(`Error submitting questionnaire for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to submit questionnaire.' });

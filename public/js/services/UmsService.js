@@ -14,6 +14,15 @@ export class PasswordResetRequiredError extends Error {
     }
 }
 
+export class InvalidCredentialsError extends Error {
+    constructor(message = 'تغيّرت كلمة مرور حسابك في نظام UMS أو أن بيانات الدخول غير صحيحة.', username = '') {
+        super(message);
+        this.name = 'InvalidCredentialsError';
+        this.code = 'INVALID_CREDENTIALS';
+        this.username = username;
+    }
+}
+
 /**
  * UmsService acts as the core application service, coordinating data flow
  * between the HTTP layer, the Storage/Cache layer, and the HTML Parser layer.
@@ -354,8 +363,17 @@ export class UmsService {
             disableRedirects: true
         });
 
+        if (postResponse.status >= 500) {
+            throw new Error(`UMS server error (${postResponse.status})`);
+        }
+
         if (postResponse.status !== 302 && postResponse.status !== 301 && postResponse.status !== 303) {
-            throw new Error('Verification failed. Credentials might have changed.');
+            const html = await postResponse.text().catch(() => '');
+            const msgs = this.parser.extractTempDataMessages(html);
+            throw new InvalidCredentialsError(
+                msgs.error || 'تغيّرت كلمة مرور حسابك في نظام UMS أو أن بيانات الدخول غير صحيحة.',
+                username
+            );
         }
 
         const postCookies = HttpClient.extractCookies(HttpClient.getHeaderValue(postResponse.headers, 'set-cookie'));
@@ -634,35 +652,157 @@ export class UmsService {
         };
     }
 
+    _isMeaningfulAcademicYears(d) {
+        return Array.isArray(d) && d.length > 0;
+    }
+
+    _isMeaningfulYearWork(d) {
+        return Array.isArray(d?.terms) && d.terms.length > 0;
+    }
+
+    _isMeaningfulGPA(d) {
+        return Array.isArray(d?.years) && d.years.length > 0;
+    }
+
+    _isMeaningfulCourses(d) {
+        return Array.isArray(d?.courses) && d.courses.length > 0;
+    }
+
+    _isMeaningfulMyAccount(d) {
+        return Boolean(d && d.levelText);
+    }
+
+    /**
+     * Diff-aware cache write: never replaces meaningful cached data with empty results,
+     * and reports whether the payload actually changed.
+     */
+    _updateCacheIfChanged(cacheKey, freshData, isMeaningfulFn) {
+        const existing = this.storage.getJson(cacheKey);
+        const hasExisting = Boolean(existing && isMeaningfulFn(existing.data));
+        const hasFresh = isMeaningfulFn(freshData);
+
+        if (!hasFresh && hasExisting) {
+            return {
+                data: existing.data,
+                changed: false,
+                updatedAt: existing.updatedAt,
+                cached: true
+            };
+        }
+
+        const nowIso = new Date().toISOString();
+        const freshSerialized = JSON.stringify(freshData);
+        const existingSerialized = hasExisting ? JSON.stringify(existing.data) : null;
+        const changed = !existing || freshSerialized !== existingSerialized;
+
+        this.storage.setJson(cacheKey, {
+            data: changed ? freshData : existing.data,
+            updatedAt: nowIso
+        });
+
+        return {
+            data: changed ? freshData : existing.data,
+            changed,
+            updatedAt: nowIso,
+            cached: false
+        };
+    }
+
+    /**
+     * Unified fallback handler for PASSWORD_RESET_REQUIRED, INVALID_CREDENTIALS, and UMS downtime.
+     */
+    _handleFetchErrorWithCache(error, cacheKey, isMeaningfulFn) {
+        const cached = this.storage.getJson(cacheKey);
+        const hasCached = Boolean(cached && isMeaningfulFn(cached.data));
+
+        if (error?.code === 'PASSWORD_RESET_REQUIRED') {
+            if (hasCached) {
+                const dataPayload = Array.isArray(cached.data)
+                    ? cached.data
+                    : { ...cached.data, passwordResetRequired: true, resetInfo: error.resetInfo };
+                return {
+                    success: true,
+                    data: dataPayload,
+                    cached: true,
+                    updatedAt: cached.updatedAt,
+                    passwordResetRequired: true,
+                    resetInfo: error.resetInfo
+                };
+            }
+            throw error;
+        }
+
+        if (error?.code === 'INVALID_CREDENTIALS') {
+            this.activeCookies = null;
+            this.activeCookiesTime = null;
+            const username = error.username || this.storage.getJson('ums_credentials')?.username || '';
+            if (hasCached) {
+                const dataPayload = Array.isArray(cached.data)
+                    ? cached.data
+                    : { ...cached.data, credentialsChanged: true, username };
+                return {
+                    success: true,
+                    data: dataPayload,
+                    cached: true,
+                    updatedAt: cached.updatedAt,
+                    credentialsChanged: true,
+                    username
+                };
+            }
+            error.username = username;
+            throw error;
+        }
+
+        if (hasCached) {
+            return {
+                success: true,
+                data: cached.data,
+                cached: true,
+                fallback: true,
+                updatedAt: cached.updatedAt
+            };
+        }
+
+        return null;
+    }
+
     /**
      * Fetches academic years.
      * Cache TTL: 24 hours.
      */
-    async getAcademicYears() {
+    async getAcademicYears(force = false) {
         const cacheKey = this._cacheKey('cache_academic_years');
-        const cached = this.storage.getCache(cacheKey, 24 * 60 * 60 * 1000);
-        if (cached) {
-            return { success: true, data: cached.data, cached: true };
+        if (!force) {
+            const cached = this.storage.getCache(cacheKey, 24 * 60 * 60 * 1000);
+            if (cached && this._isMeaningfulAcademicYears(cached.data)) {
+                return { success: true, data: cached.data, cached: true };
+            }
         }
 
-        const cookies = await this.getValidCookies();
-        const response = await this.http.request({
-            url: 'https://ums.asu.edu.eg/StudentGrades/GetAllStudentAcademicYears',
-            method: 'GET',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
-                'Accept': 'application/json, text/javascript, */*; q=0.01',
-                'Referer': 'https://ums.asu.edu.eg/YearWorkGradesForStudent',
-                'Cookie': this._withCulture(cookies),
-                'X-Requested-With': 'XMLHttpRequest'
-            }
-        });
+        try {
+            const cookies = await this.getValidCookies();
+            const response = await this.http.request({
+                url: 'https://ums.asu.edu.eg/StudentGrades/GetAllStudentAcademicYears',
+                method: 'GET',
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
+                    'Accept': 'application/json, text/javascript, */*; q=0.01',
+                    'Referer': 'https://ums.asu.edu.eg/YearWorkGradesForStudent',
+                    'Cookie': this._withCulture(cookies),
+                    'X-Requested-With': 'XMLHttpRequest'
+                }
+            });
 
-        const rawText = await response.text();
-        this._assertNotPasswordResetHtml(rawText, response.headers, cookies);
-        const data = typeof response.data === 'object' && response.data !== null ? response.data : JSON.parse(rawText);
-        this.storage.setCache(cacheKey, data);
-        return { success: true, data, cached: false };
+            const rawText = await response.text();
+            this._assertNotPasswordResetHtml(rawText, response.headers, cookies);
+            const data = typeof response.data === 'object' && response.data !== null ? response.data : JSON.parse(rawText);
+            const saved = this._updateCacheIfChanged(cacheKey, data, (d) => this._isMeaningfulAcademicYears(d));
+            return { success: true, data: saved.data, cached: saved.cached, changed: saved.changed };
+        } catch (error) {
+            const fallback = this._handleFetchErrorWithCache(error, cacheKey, (d) => this._isMeaningfulAcademicYears(d));
+            if (fallback) return fallback;
+            throw error;
+        }
     }
 
     /**
@@ -733,40 +873,16 @@ export class UmsService {
                 return { success: true, data: parsed, cached: false, updatedAt: new Date().toISOString() };
             }
 
-            this.storage.setCache(cacheKey, parsed);
-            
-            return { success: true, data: parsed, cached: false, updatedAt: new Date().toISOString() };
+            const saved = this._updateCacheIfChanged(cacheKey, parsed, (d) => this._isMeaningfulYearWork(d));
+            return { success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt };
         } catch (error) {
-            if (error.code === 'PASSWORD_RESET_REQUIRED') {
-                const cached = this.storage.getJson(cacheKey);
-                if (cached && Array.isArray(cached.data?.terms) && cached.data.terms.length > 0) {
-                    return {
-                        success: true,
-                        data: {
-                            ...cached.data,
-                            passwordResetRequired: true,
-                            resetInfo: error.resetInfo
-                        },
-                        cached: true,
-                        updatedAt: cached.updatedAt,
-                        passwordResetRequired: true,
-                        resetInfo: error.resetInfo
-                    };
-                }
-                throw error;
-            }
+            const fallback = this._handleFetchErrorWithCache(error, cacheKey, (d) => this._isMeaningfulYearWork(d));
+            if (fallback) return fallback;
+
             console.error('Error in UmsService.getYearWorkGrades:', error);
-
-            // Attempt to serve expired cache from storage
-            const cached = this.storage.getJson(cacheKey);
-            if (cached) {
-                console.log(`Serving stale cached year work grades for ${cacheKey} in UmsService as fallback.`);
-                return { success: true, data: cached.data, cached: true, fallback: true, updatedAt: cached.updatedAt };
-            }
-
             const isAr = this.getCulture() === 'ar';
-            const errorMsg = isAr 
-                ? 'نظام UMS الرسمي غير متاح حالياً لعرض درجات أعمال السنة. يرجى المحاولة لاحقاً.' 
+            const errorMsg = isAr
+                ? 'نظام UMS الرسمي غير متاح حالياً لعرض درجات أعمال السنة. يرجى المحاولة لاحقاً.'
                 : 'The official UMS is currently down for this functionality. Please try again later.';
             throw new Error(errorMsg);
         }
@@ -820,34 +936,12 @@ export class UmsService {
                 return { success: true, data: parsed, cached: false, updatedAt: new Date().toISOString() };
             }
 
-            this.storage.setCache(cacheKey, parsed);
-
-            return { success: true, data: parsed, cached: false, updatedAt: new Date().toISOString() };
+            const saved = this._updateCacheIfChanged(cacheKey, parsed, (d) => this._isMeaningfulGPA(d));
+            return { success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt };
         } catch (error) {
-            if (error.code === 'PASSWORD_RESET_REQUIRED') {
-                const cached = this.storage.getJson(cacheKey);
-                if (cached && Array.isArray(cached.data?.years) && cached.data.years.length > 0) {
-                    return {
-                        success: true,
-                        data: {
-                            ...cached.data,
-                            passwordResetRequired: true,
-                            resetInfo: error.resetInfo
-                        },
-                        cached: true,
-                        updatedAt: cached.updatedAt,
-                        passwordResetRequired: true,
-                        resetInfo: error.resetInfo
-                    };
-                }
-                throw error;
-            }
+            const fallback = this._handleFetchErrorWithCache(error, cacheKey, (d) => this._isMeaningfulGPA(d));
+            if (fallback) return fallback;
             console.error('Error in UmsService.getGPA:', error);
-            const cached = this.storage.getJson(cacheKey);
-            if (cached) {
-                console.log(`Serving stale cached GPA for ${cacheKey} in UmsService as fallback.`);
-                return { success: true, data: cached.data, cached: true, fallback: true, updatedAt: cached.updatedAt };
-            }
             throw error;
         }
     }
@@ -865,24 +959,29 @@ export class UmsService {
             }
         }
 
-        const cookies = await this.getValidCookies();
-        const response = await this.http.request({
-            url: 'https://ums.asu.edu.eg/UserInformation/CurrentCourse',
-            method: 'GET',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Referer': 'https://ums.asu.edu.eg/UserInformation/MyAccount',
-                'Cookie': this._withCulture(cookies)
-            }
-        });
+        try {
+            const cookies = await this.getValidCookies();
+            const response = await this.http.request({
+                url: 'https://ums.asu.edu.eg/UserInformation/CurrentCourse',
+                method: 'GET',
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Referer': 'https://ums.asu.edu.eg/UserInformation/MyAccount',
+                    'Cookie': this._withCulture(cookies)
+                }
+            });
 
-        const htmlText = await response.text();
-        this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
-        const parsed = this.parser.parseCurrentCourses(htmlText);
-        this.storage.setCache(cacheKey, parsed);
-
-        return { success: true, data: parsed, cached: false, updatedAt: new Date().toISOString() };
+            const htmlText = await response.text();
+            this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
+            const parsed = this.parser.parseCurrentCourses(htmlText);
+            const saved = this._updateCacheIfChanged(cacheKey, parsed, (d) => this._isMeaningfulCourses(d));
+            return { success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt };
+        } catch (error) {
+            const fallback = this._handleFetchErrorWithCache(error, cacheKey, (d) => this._isMeaningfulCourses(d));
+            if (fallback) return fallback;
+            throw error;
+        }
     }
 
     /**
@@ -898,23 +997,28 @@ export class UmsService {
             }
         }
 
-        const cookies = await this.getValidCookies();
-        const response = await this.http.request({
-            url: 'https://ums.asu.edu.eg/UserInformation/MyAccount',
-            method: 'GET',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Cookie': this._withCulture(cookies)
-            }
-        });
+        try {
+            const cookies = await this.getValidCookies();
+            const response = await this.http.request({
+                url: 'https://ums.asu.edu.eg/UserInformation/MyAccount',
+                method: 'GET',
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Cookie': this._withCulture(cookies)
+                }
+            });
 
-        const htmlText = await response.text();
-        this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
-        const parsed = this.parser.parseMyAccountInfo(htmlText);
-        this.storage.setCache(cacheKey, parsed);
-
-        return { success: true, data: parsed, cached: false, updatedAt: new Date().toISOString() };
+            const htmlText = await response.text();
+            this._assertNotPasswordResetHtml(htmlText, response.headers, cookies);
+            const parsed = this.parser.parseMyAccountInfo(htmlText);
+            const saved = this._updateCacheIfChanged(cacheKey, parsed, (d) => this._isMeaningfulMyAccount(d));
+            return { success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt };
+        } catch (error) {
+            const fallback = this._handleFetchErrorWithCache(error, cacheKey, (d) => this._isMeaningfulMyAccount(d));
+            if (fallback) return fallback;
+            throw error;
+        }
     }
 
     /**
