@@ -505,3 +505,52 @@
 .cal-day.is-selected .cal-dot {
     background: #fff;
 }
+
+/* WhatsApp Subject Request Card */
+.schedule-whatsapp-card {
+    margin-top: 22px;
+    background: var(--panel-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    padding: 14px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.schedule-whatsapp-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 0.86rem;
+}
+
+.schedule-whatsapp-text strong {
+    color: var(--text-primary);
+    font-size: 0.92rem;
+}
+
+.schedule-whatsapp-text span {
+    color: var(--text-secondary);
+}
+
+.schedule-whatsapp-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    background: #25d366;
+    color: #fff;
+    text-decoration: none;
+    font-weight: 700;
+    font-size: 0.86rem;
+    padding: 9px 15px;
+    border-radius: 10px;
+    transition: opacity 0.15s ease;
+    white-space: nowrap;
+}
+
+.schedule-whatsapp-btn:hover {
+    opacity: 0.9;
+}
