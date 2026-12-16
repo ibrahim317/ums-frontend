@@ -12,6 +12,7 @@
     <link rel="stylesheet" href="css/components.css">
     <link rel="stylesheet" href="css/grades.css">
     <link rel="stylesheet" href="css/search.css">
+    <link rel="stylesheet" href="css/schedule.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 
@@ -30,7 +31,7 @@
         <header class="top-navbar hidden" id="top-navbar">
             <div class="nav-left">
                 <div class="nav-logo">
-                    UMS Dashboard
+                    SGP
                 </div>
             </div>
             <div class="nav-right">
@@ -52,14 +53,6 @@
                         </svg>
                     </button>
                 </div>
-                <button id="logout-nav-btn" class="logout-icon-btn" title="تسجيل الخروج">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                        stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-                        <polyline points="16 17 21 12 16 7"></polyline>
-                        <line x1="21" y1="12" x2="9" y2="12"></line>
-                    </svg>
-                </button>
             </div>
         </header>
 
@@ -117,41 +110,30 @@
             <!-- SIDEBAR -->
             <aside class="sidebar">
                 <nav class="sidebar-nav">
-                    <button class="sidebar-link active" data-target="year-work-tab" data-title="درجات أعمال السنة">
+                    <button class="sidebar-link active" id="grades-hub-btn" data-hub="grades" data-target="year-work-tab" data-title="الدرجات والسجل الأكاديمي">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                             stroke-width="2">
-                            <line x1="8" y1="6" x2="21" y2="6"></line>
-                            <line x1="8" y1="12" x2="21" y2="12"></line>
-                            <line x1="8" y1="18" x2="21" y2="18"></line>
-                            <line x1="3" y1="6" x2="3.01" y2="6"></line>
-                            <line x1="3" y1="12" x2="3.01" y2="12"></line>
-                            <line x1="3" y1="18" x2="3.01" y2="18"></line>
+                            <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"></path>
                         </svg>
-                        أعمال السنة
+                        الدرجات
                     </button>
-                    <button class="sidebar-link" data-target="predictor-tab" data-title="توقعات الدرجات">
+                    <button class="sidebar-link" data-target="schedule-tab" data-title="الجدول والمواعيد">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                            stroke-width="2">
-                            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+                            <line x1="16" y1="2" x2="16" y2="6"></line>
+                            <line x1="8" y1="2" x2="8" y2="6"></line>
+                            <line x1="3" y1="10" x2="21" y2="10"></line>
                         </svg>
-                        التوقعات
+                        الجدول
                     </button>
-                    <button class="sidebar-link" data-target="gpa-tab" data-title="السجل الأكاديمي (GPA)">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                            stroke-width="2">
-                            <path
-                                d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z">
-                            </path>
-                        </svg>
-                        GPA
-                    </button>
-                    <button class="sidebar-link" data-target="analytics-tab" data-title="تحليلات أكاديمية">
+                    <button class="sidebar-link" id="insights-hub-btn" data-hub="insights" data-target="analytics-tab" data-title="التوقعات والتحليلات">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <line x1="18" y1="20" x2="18" y2="10"></line>
                             <line x1="12" y1="20" x2="12" y2="4"></line>
                             <line x1="6" y1="20" x2="6" y2="14"></line>
                         </svg>
-                        تحليلات
+                        التحليلات
                     </button>
                     <button class="sidebar-link" data-target="settings-tab" data-title="الإعدادات">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -187,6 +169,18 @@
                 </div>
 
                 <div class="dashboard-panel">
+                    <!-- Segmented Sub-Tabs for Grades Hub (Year Work + GPA) -->
+                    <div id="grades-subtabs" class="grades-subtabs">
+                        <button type="button" class="grades-subtab-btn active" data-subtab="year-work-tab" data-title="درجات أعمال السنة">أعمال السنة</button>
+                        <button type="button" class="grades-subtab-btn" data-subtab="gpa-tab" data-title="السجل الأكاديمي (GPA)">السجل الأكاديمي (GPA)</button>
+                    </div>
+
+                    <!-- Segmented Sub-Tabs for Insights Hub (Analytics + Predictor) -->
+                    <div id="insights-subtabs" class="grades-subtabs hidden">
+                        <button type="button" class="grades-subtab-btn active" data-subtab="analytics-tab" data-title="تحليلات أكاديمية">تحليلات أكاديمية</button>
+                        <button type="button" class="grades-subtab-btn" data-subtab="predictor-tab" data-title="توقعات الدرجات">توقعات الدرجات</button>
+                    </div>
+
                     <div id="loader" class="loader-container">
                         <div class="spinner"></div>
                         <p id="loader-text">جاري جلب البيانات من النظام...</p>
@@ -246,6 +240,11 @@
                         <div id="analytics-container" class="grades-container"></div>
                     </div>
 
+                    <!-- TAB CONTENT: SCHEDULE (v2.0.0) -->
+                    <div id="schedule-tab" class="tab-content hidden">
+                        <div id="schedule-container"></div>
+                    </div>
+
                     <!-- TAB CONTENT: SETTINGS -->
                     <div id="settings-tab" class="tab-content hidden">
                         <div class="term-section">
@@ -268,6 +267,13 @@
                                                 <option value="light">مضيء (Light)</option>
                                                 <option value="dark">داكن (Dark)</option>
                                             </select>
+                                        </li>
+                                        <li style="align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border-top: 1px solid var(--border-color); padding-top: 12px; margin-top: 8px;">
+                                            <span class="grade-label">الرقم الأكاديمي للجدول (Student ID)</span>
+                                            <div style="display: flex; gap: 8px; align-items: center;">
+                                                <input type="text" id="settings-student-id-input" inputmode="numeric" dir="ltr" placeholder="2024170000" class="settings-select" style="width: 150px; text-align: center;" />
+                                                <button type="button" id="settings-student-id-save" class="secondary-btn" style="padding: 6px 12px; font-size: 0.85rem; margin: 0; min-height: unset; height: 34px; line-height: 20px;">حفظ</button>
+                                            </div>
                                         </li>
                                     </ul>
                                 </div>
@@ -304,6 +310,29 @@
                                         <li style="align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--border-color); padding-top: 12px; margin-top: 8px;">
                                             <span class="grade-label" style="margin-bottom: 0;">سجل التحديثات وما الجديد:</span>
                                             <button id="open-release-notes-btn" class="secondary-btn" style="padding: 6px 12px; font-size: 0.85rem; margin: 0; min-height: unset; height: 32px; line-height: 20px;">عرض سجل التحديثات</button>
+                                        </li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="term-section">
+                            <div class="term-header">
+                                <h2>الحساب</h2>
+                            </div>
+                            <div class="term-content" style="grid-template-columns: 1fr;">
+                                <div class="subject-card" style="box-shadow: none;">
+                                    <ul class="subject-grades">
+                                        <li style="align-items: center; justify-content: space-between; gap: 12px;">
+                                            <span class="grade-label" style="margin-bottom: 0;">إنهاء الجلسة الحالية والعودة لتسجيل الدخول</span>
+                                            <button type="button" id="settings-logout-btn" class="logout-ghost-btn" style="width: auto; padding: 8px 16px; border: 1px solid rgba(220, 38, 38, 0.35);">
+                                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                                                    <polyline points="16 17 21 12 16 7"></polyline>
+                                                    <line x1="21" y1="12" x2="9" y2="12"></line>
+                                                </svg>
+                                                تسجيل الخروج
+                                            </button>
                                         </li>
                                     </ul>
                                 </div>
@@ -354,14 +383,31 @@
                         </div>
 
                         <div class="release-notes-timeline">
+                            <!-- v2.0.0 -->
+                            <div class="term-section release-note-card">
+                                <div class="term-header release-note-header">
+                                    <div class="release-note-title-wrap">
+                                        <span class="term-badge release-version-badge current-version">v2.0.0</span>
+                                        <h2>تصميم جديد للتنقل على الموبايل + ميزة الجدول والمواعيد</h2>
+                                    </div>
+                                    <span class="release-status-tag">الإصدار الحالي</span>
+                                </div>
+                                <div class="term-content release-note-content">
+                                    <ul class="release-note-list">
+                                        <li><strong>ميزة الجدول والمواعيد الجديدة:</strong> عرض مواعيد الكويزات، الميدتيرم، الفاينال، العملي والمناقشات باستخدام الرقم الأكاديمي الخاص بك مع تفاصيل المكان، اللجنة، رقم الجلوس، والسكشن.</li>
+                                        <li><strong>شريط تنقل أبسط للموبايل:</strong> دمج أعمال السنة و GPA داخل تبويب "الدرجات"، ودمج التوقعات والتحليلات داخل تبويب "التحليلات"، ونقل تسجيل الخروج إلى الإعدادات.</li>
+                                        <li><strong>تخزين مؤقت ذكي للجدول:</strong> يعمل حتى لو كان موقع UMS متوقفاً مع دعم تحديث فوري وتحديد للمواعيد الجديدة أو الملغاة.</li>
+                                    </ul>
+                                </div>
+                            </div>
+
                             <!-- v1.3.0 -->
                             <div class="term-section release-note-card">
                                 <div class="term-header release-note-header">
                                     <div class="release-note-title-wrap">
-                                        <span class="term-badge release-version-badge current-version">v1.3.0</span>
+                                        <span class="term-badge release-version-badge">v1.3.0</span>
                                         <h2>تحديث ذكي بالفروق ومعالجة تغيير كلمة المرور من موقع UMS</h2>
                                     </div>
-                                    <span class="release-status-tag">الإصدار الحالي</span>
                                 </div>
                                 <div class="release-note-body">
                                     <ul class="release-note-list">

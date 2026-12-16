@@ -14,6 +14,8 @@ import { AuthController } from './controllers/AuthController.js';
 import { DashboardController } from './controllers/DashboardController.js';
 import { PasswordResetController } from './controllers/PasswordResetController.js';
 import { UpdateCredentialsController } from './controllers/UpdateCredentialsController.js';
+import { ScheduleService } from './services/ScheduleService.js';
+import { ScheduleController } from './controllers/ScheduleController.js';
 import { Dialog } from './utils/Dialog.js';
 
 /**
@@ -102,11 +104,16 @@ document.addEventListener('DOMContentLoaded', () => {
         updateCredentialsController
     );
 
+    const scheduleService = new ScheduleService();
+    const scheduleController = new ScheduleController(scheduleService, dashboardController);
+    dashboardController.setScheduleController(scheduleController);
+
     // 5. Initialize event listeners inside controllers
     passwordResetController.init();
     updateCredentialsController.init();
     authController.init();
     dashboardController.init();
+    scheduleController.init();
 
     // 6. Bind search button events in navigation header
     const searchNavBtn = document.getElementById('search-nav-btn');

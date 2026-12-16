@@ -25,7 +25,7 @@ export class AuthController {
         this.loginError = document.getElementById('login-error');
 
         this.logoutBtn = document.getElementById('logout-btn');
-        this.logoutNavBtn = document.getElementById('logout-nav-btn');
+        this.settingsLogoutBtn = document.getElementById('settings-logout-btn');
     }
 
     /**
@@ -38,8 +38,8 @@ export class AuthController {
         if (this.logoutBtn) {
             this.logoutBtn.addEventListener('click', () => this.requestLogout());
         }
-        if (this.logoutNavBtn) {
-            this.logoutNavBtn.addEventListener('click', () => this.requestLogout());
+        if (this.settingsLogoutBtn) {
+            this.settingsLogoutBtn.addEventListener('click', () => this.requestLogout());
         }
 
         // Toggle password visibility

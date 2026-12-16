@@ -31,16 +31,23 @@ export class DashboardController {
         this.gpaTab = document.getElementById('gpa-tab');
         this.predictorTab = document.getElementById('predictor-tab');
         this.analyticsTab = document.getElementById('analytics-tab');
+        this.scheduleTab = document.getElementById('schedule-tab');
         this.settingsTab = document.getElementById('settings-tab');
         this.releaseNotesTab = document.getElementById('release-notes-tab');
+        this.gradesSubtabs = document.getElementById('grades-subtabs');
+        this.insightsSubtabs = document.getElementById('insights-subtabs');
         this.appWebVersionSpan = document.getElementById('app-web-version');
         this.pageTitle = document.getElementById('page-title');
 
-        this.yearWorkTabBtn = document.querySelector('[data-target="year-work-tab"]');
-        this.gpaTabBtn = document.querySelector('[data-target="gpa-tab"]');
-        this.predictorTabBtn = document.querySelector('[data-target="predictor-tab"]');
-        this.analyticsTabBtn = document.querySelector('[data-target="analytics-tab"]');
-        this.settingsTabBtn = document.querySelector('[data-target="settings-tab"]');
+        this.gradesHubBtn = document.getElementById('grades-hub-btn');
+        this.insightsHubBtn = document.getElementById('insights-hub-btn');
+        this.scheduleTabBtn = document.querySelector('[data-target="schedule-tab"]');
+        this.settingsTabBtn = document.querySelector('.sidebar-link[data-target="settings-tab"]');
+
+        this.activeTabId = 'year-work-tab';
+        this.lastGradesSubtab = 'year-work-tab';
+        this.lastInsightsSubtab = 'analytics-tab';
+        this.scheduleController = null;
 
         this.fetchedVersion = null;
         this.yearWorkSummerBreak = false;
@@ -258,12 +265,29 @@ export class DashboardController {
     /**
      * Attaches DOM event listeners for navigation, selectors, and revalidation buttons.
      */
+    setScheduleController(scheduleController) {
+        this.scheduleController = scheduleController;
+    }
+
     init() {
-        if (this.yearWorkTabBtn) this.yearWorkTabBtn.addEventListener('click', () => this.switchTab('year-work-tab'));
-        if (this.gpaTabBtn) this.gpaTabBtn.addEventListener('click', () => this.switchTab('gpa-tab'));
-        if (this.predictorTabBtn) this.predictorTabBtn.addEventListener('click', () => this.switchTab('predictor-tab'));
-        if (this.analyticsTabBtn) this.analyticsTabBtn.addEventListener('click', () => this.switchTab('analytics-tab'));
+        if (this.gradesHubBtn) {
+            this.gradesHubBtn.addEventListener('click', () => this.switchTab(this.lastGradesSubtab || 'year-work-tab'));
+        }
+        if (this.insightsHubBtn) {
+            this.insightsHubBtn.addEventListener('click', () => this.switchTab(this.lastInsightsSubtab || 'predictor-tab'));
+        }
+        if (this.scheduleTabBtn) this.scheduleTabBtn.addEventListener('click', () => this.switchTab('schedule-tab'));
         if (this.settingsTabBtn) this.settingsTabBtn.addEventListener('click', () => this.switchTab('settings-tab'));
+
+        [this.gradesSubtabs, this.insightsSubtabs].forEach((bar) => {
+            if (!bar) return;
+            bar.querySelectorAll('.grades-subtab-btn').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const target = btn.getAttribute('data-subtab');
+                    if (target) this.switchTab(target);
+                });
+            });
+        });
 
         if (this.yearSelect) {
             this.yearSelect.addEventListener('change', async (e) => {
@@ -277,10 +301,10 @@ export class DashboardController {
 
         if (this.retryBtn) {
             this.retryBtn.addEventListener('click', () => {
-                if (this.yearWorkTabBtn && this.yearWorkTabBtn.classList.contains('active')) {
-                    this.initializeDashboard();
-                } else {
+                if (this.activeTabId === 'gpa-tab') {
                     this.switchTab('gpa-tab');
+                } else {
+                    this.initializeDashboard();
                 }
             });
         }
@@ -362,6 +386,9 @@ export class DashboardController {
         this.credentialsChangedPrompted = false;
         if (appState.attemptedYearWorkYears) {
             appState.attemptedYearWorkYears.clear();
+        }
+        if (this.scheduleController) {
+            this.scheduleController.reset();
         }
         const gradesContainer = document.getElementById('grades-container');
         const gpaContainer = document.getElementById('gpa-container');
@@ -1471,6 +1498,9 @@ export class DashboardController {
      * Initializes language preferences values and fetches web version.
      */
     async loadSettings() {
+        if (this.scheduleController) {
+            this.scheduleController.syncSettingsField();
+        }
         const cultureSelect = document.getElementById('ums-culture-select');
         if (cultureSelect) {
             const saved = localStorage.getItem('ums_culture') || 'ar';
@@ -1552,12 +1582,56 @@ export class DashboardController {
      * Toggles dashboard active visual tab layouts.
      */
     async switchTab(targetId) {
+        this.activeTabId = targetId;
+        const isGradesHub = targetId === 'year-work-tab' || targetId === 'gpa-tab';
+        const isInsightsHub = targetId === 'predictor-tab' || targetId === 'analytics-tab';
+
         document.querySelectorAll('.sidebar-link').forEach(btn => btn.classList.remove('active'));
-        const activeLink = document.querySelector(`[data-target="${targetId}"]`);
-        if (activeLink) {
-            activeLink.classList.add('active');
-            if (this.pageTitle) {
-                this.pageTitle.textContent = activeLink.getAttribute('data-title');
+        if (this.gradesSubtabs) this.gradesSubtabs.classList.add('hidden');
+        if (this.insightsSubtabs) this.insightsSubtabs.classList.add('hidden');
+
+        if (isGradesHub) {
+            this.lastGradesSubtab = targetId;
+            if (this.gradesHubBtn) {
+                this.gradesHubBtn.classList.add('active');
+                this.gradesHubBtn.setAttribute('data-target', targetId);
+            }
+            if (this.gradesSubtabs) {
+                this.gradesSubtabs.classList.remove('hidden');
+                this.gradesSubtabs.querySelectorAll('.grades-subtab-btn').forEach((btn) => {
+                    const isMatch = btn.getAttribute('data-subtab') === targetId;
+                    btn.classList.toggle('active', isMatch);
+                    if (isMatch && this.pageTitle) {
+                        this.pageTitle.textContent = btn.getAttribute('data-title');
+                    }
+                });
+            }
+        } else if (isInsightsHub) {
+            this.lastInsightsSubtab = targetId;
+            if (this.insightsHubBtn) {
+                this.insightsHubBtn.classList.add('active');
+                this.insightsHubBtn.setAttribute('data-target', targetId);
+            }
+            if (this.insightsSubtabs) {
+                this.insightsSubtabs.classList.remove('hidden');
+                this.insightsSubtabs.querySelectorAll('.grades-subtab-btn').forEach((btn) => {
+                    const isMatch = btn.getAttribute('data-subtab') === targetId;
+                    btn.classList.toggle('active', isMatch);
+                    if (isMatch && this.pageTitle) {
+                        this.pageTitle.textContent = btn.getAttribute('data-title');
+                    }
+                });
+            }
+        } else {
+            const activeLink = document.querySelector(`.sidebar-link[data-target="${targetId}"]`);
+            if (activeLink) {
+                activeLink.classList.add('active');
+                if (this.pageTitle) {
+                    this.pageTitle.textContent = activeLink.getAttribute('data-title');
+                }
+            }
+            if (targetId === 'release-notes-tab' && this.settingsTabBtn) {
+                this.settingsTabBtn.classList.add('active');
             }
         }
 
@@ -1566,6 +1640,7 @@ export class DashboardController {
         if (this.gpaTab) this.gpaTab.classList.add('hidden');
         if (this.predictorTab) this.predictorTab.classList.add('hidden');
         if (this.analyticsTab) this.analyticsTab.classList.add('hidden');
+        if (this.scheduleTab) this.scheduleTab.classList.add('hidden');
         if (this.settingsTab) this.settingsTab.classList.add('hidden');
         if (this.releaseNotesTab) this.releaseNotesTab.classList.add('hidden');
 
@@ -1585,6 +1660,11 @@ export class DashboardController {
                 if (this.gpaTab) this.gpaTab.classList.remove('hidden');
                 this.updateNavCacheInfo(appState.gpaCacheTime, () => this.loadGPA(true));
             }
+        } else if (targetId === 'schedule-tab') {
+            if (this.scheduleTab) this.scheduleTab.classList.remove('hidden');
+            if (this.scheduleController) {
+                await this.scheduleController.load(false);
+            }
         } else if (targetId === 'predictor-tab') {
             await this.loadPredictorData();
         } else if (targetId === 'analytics-tab') {
@@ -1595,7 +1675,6 @@ export class DashboardController {
             if (this.settingsTab) this.settingsTab.classList.remove('hidden');
         } else if (targetId === 'release-notes-tab') {
             this.hideNavCacheInfo();
-            if (this.settingsTabBtn) this.settingsTabBtn.classList.add('active');
             if (this.pageTitle) this.pageTitle.textContent = 'سجل التحديثات';
             if (this.releaseNotesTab) {
                 this.releaseNotesTab.classList.remove('hidden');

@@ -1,4 +1,5 @@
 import { getSavedAccounts, removeAccount } from '../auth.js';
+import { ScheduleService } from '../services/ScheduleService.js';
 import { Dialog } from '../utils/Dialog.js';
 
 /**
@@ -90,6 +91,7 @@ export class SavedAccountsController {
             'إلغاء',
             () => {
                 removeAccount(username);
+                new ScheduleService().removeStudentIdForAccount(username);
                 this.render();
             }
         );
