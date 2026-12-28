@@ -9,6 +9,7 @@ yarn-error.log
 
 # Database
 *.db
+*.db-*
 *.sqlite
 *.sqlite3
 auth.db
@@ -42,4 +43,12 @@ dump.json
 
 build/
 *.apk
+*.pem
+*.pem.pub
+*.key
+*.keystore
+*.jks
+*.p12
+updates/feed/
+updates/sgp-updates
 rules.pdf

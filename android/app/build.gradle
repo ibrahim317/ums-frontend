@@ -1,17 +1,20 @@
 apply plugin: 'com.android.application'
 
+def signingPath = System.getenv('SGP_ANDROID_KEYSTORE')
+
 android {
     namespace = "com.ums.studentportal"
     compileSdk = rootProject.ext.compileSdkVersion
     signingConfigs {
         release {
-            storeFile file('release.keystore')
-            storePassword 'studentportal'
-            keyAlias 'releaseKey'
-            keyPassword 'studentportal'
+            if (signingPath) {
+                storeFile file(signingPath)
+                storePassword System.getenv('SGP_ANDROID_STORE_PASSWORD')
+                keyAlias System.getenv('SGP_ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('SGP_ANDROID_KEY_PASSWORD')
+            }
         }
     }
-
     defaultConfig {
         applicationId "com.ums.studentportal"
         minSdkVersion rootProject.ext.minSdkVersion
@@ -27,7 +30,7 @@ android {
     }
     buildTypes {
         release {
-            signingConfig signingConfigs.release
+            if (signingPath) signingConfig signingConfigs.release
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
