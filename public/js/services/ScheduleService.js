@@ -221,13 +221,63 @@ export class ScheduleService {
             headers['If-None-Match'] = cached.etag;
         }
 
+        const getHeader = (resHeaders, name) => {
+            if (!resHeaders) return '';
+            if (typeof resHeaders.get === 'function') {
+                return resHeaders.get(name) || '';
+            }
+            const lower = name.toLowerCase();
+            for (const key of Object.keys(resHeaders)) {
+                if (key.toLowerCase() === lower) {
+                    const val = resHeaders[key];
+                    return Array.isArray(val) ? String(val[0] || '') : String(val ?? '');
+                }
+            }
+            return '';
+        };
+
         try {
             const url = `${SCHEDULE_API_BASE}/v1/students/${encodeURIComponent(normalizedId)}/events`;
-            const response = await fetch(url, { method: 'GET', headers });
+            const capacitorHttp = typeof window !== 'undefined' ? window.Capacitor?.Plugins?.CapacitorHttp : null;
 
-            if (response.status === 304 && cached) {
+            let status;
+            let resHeaders;
+            let parseJson;
+
+            if (capacitorHttp) {
+                // Use native CapacitorHttp directly so HTTP 304 Not Modified doesn't crash
+                // Capacitor's patched window.fetch (which tries new Response("", { status: 304 })).
+                const nativeRes = await capacitorHttp.request({
+                    url,
+                    method: 'GET',
+                    headers,
+                    connectTimeout: 5000,
+                    readTimeout: 15000
+                });
+                status = nativeRes.status;
+                resHeaders = nativeRes.headers || {};
+                parseJson = async () => (typeof nativeRes.data === 'string' ? JSON.parse(nativeRes.data) : nativeRes.data);
+            } else {
+                const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                let timer = null;
+                const fetchOpts = { method: 'GET', headers };
+                if (controller) {
+                    fetchOpts.signal = controller.signal;
+                    timer = setTimeout(() => controller.abort(), 15000);
+                }
+                try {
+                    const response = await fetch(url, fetchOpts);
+                    status = response.status;
+                    resHeaders = response.headers;
+                    parseJson = async () => response.json();
+                } finally {
+                    if (timer) clearTimeout(timer);
+                }
+            }
+
+            if (status === 304 && cached) {
                 const updated = this._saveCachedSchedule(normalizedId, {
-                    etag: response.headers.get('ETag') || cached.etag,
+                    etag: getHeader(resHeaders, 'ETag') || cached.etag,
                     events: cached.events,
                     fetchedAt: new Date().toISOString()
                 });
@@ -241,8 +291,8 @@ export class ScheduleService {
                 };
             }
 
-            if (response.status === 429) {
-                const retryHeader = parseInt(response.headers.get('Retry-After') || '60', 10);
+            if (status === 429) {
+                const retryHeader = parseInt(getHeader(resHeaders, 'Retry-After') || '60', 10);
                 const retryAfterSec = isNaN(retryHeader) ? 60 : retryHeader;
                 if (cached) {
                     return {
@@ -255,21 +305,23 @@ export class ScheduleService {
                         retryAfterSec
                     };
                 }
-                throw new Error(`تم تجاوز حد الطلبات مؤقتاً. حاول مرة أخرى بعد ${retryAfterSec} ثانية.`);
+                throw new Error('تعذر تحميل الجدول حالياً. يرجى المحاولة بعد قليل.');
             }
 
-            if (!response.ok) {
-                let errMsg = `فشل جلب الجدول (${response.status})`;
+            if (status < 200 || status >= 300) {
+                let errMsg = `فشل جلب الجدول (${status})`;
                 try {
-                    const errBody = await response.json();
+                    const errBody = await parseJson();
                     if (errBody?.message) errMsg = errBody.message;
                 } catch (e) { /* ignore */ }
                 throw new Error(errMsg);
             }
 
-            const data = await response.json();
-            const etag = response.headers.get('ETag') || '';
+            const data = await parseJson();
+            const etag = getHeader(resHeaders, 'ETag') || '';
             const events = Array.isArray(data?.events) ? data.events : [];
+            const prevSerialized = cached ? JSON.stringify(cached.events || []) : null;
+            const changed = !cached || prevSerialized !== JSON.stringify(events);
             const saved = this._saveCachedSchedule(normalizedId, {
                 etag,
                 events,
@@ -281,7 +333,8 @@ export class ScheduleService {
                 events: saved.events,
                 fetchedAt: saved.fetchedAt,
                 previousSeenAt,
-                fromCache: false
+                fromCache: false,
+                changed
             };
         } catch (err) {
             if (cached) {

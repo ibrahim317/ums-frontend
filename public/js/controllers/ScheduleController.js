@@ -92,22 +92,23 @@ export class ScheduleController {
                 </div>`;
         }
 
+        const navRevalidateBtn = document.getElementById('nav-revalidate-btn');
+        if (forceRefresh && navRevalidateBtn) {
+            navRevalidateBtn.classList.add('spinning');
+            navRevalidateBtn.disabled = true;
+        }
+
         try {
             const result = await this.scheduleService.getSchedule(studentId, forceRefresh);
             this.lastResult = result;
 
-            let notice = '';
-            if (result.cooldownActive) {
-                this.dashboard.showToast(`يرجى الانتظار ${result.cooldownSec} ثانية قبل التحديث مجدداً`, 'warning');
-            } else if (result.rateLimited) {
-                notice = `تم عرض النسخة المحفوظة — يرجى الانتظار ${result.retryAfterSec} ثانية قبل التحديث.`;
-            } else if (result.offline) {
-                notice = 'تعذر الاتصال بخادم الجدول — يتم عرض آخر نسخة محفوظة.';
-            } else if (forceRefresh && !result.fromCache) {
+            // Keep caching, ETag 304, cooldowns, and rate limits completely silent behind the UI.
+            // Never alarm the user with cache/cooldown/rate-limit banners when their schedule is already displayed.
+            if (forceRefresh && !result.fromCache && result.changed) {
                 this.dashboard.showToast('تم تحديث الجدول', 'success');
             }
 
-            this._renderCurrent(notice);
+            this._renderCurrent('');
             this.dashboard.updateNavCacheInfo(result.fetchedAt, () => this.load(true));
             this.scheduleService.markScheduleSeen(studentId);
         } catch (err) {
@@ -120,6 +121,11 @@ export class ScheduleController {
             const retryBtn = document.getElementById('schedule-retry-btn');
             if (retryBtn) {
                 retryBtn.addEventListener('click', () => this.load(true));
+            }
+        } finally {
+            if (navRevalidateBtn) {
+                navRevalidateBtn.classList.remove('spinning');
+                navRevalidateBtn.disabled = false;
             }
         }
     }

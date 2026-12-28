@@ -4,7 +4,7 @@
  */
 export class AppState {
     constructor() {
-        this.CURRENT_APP_VERSION = "2.1.0";
+        this.CURRENT_APP_VERSION = "2.1.1";
         this.clearAll();
     }
 
