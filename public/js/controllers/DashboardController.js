@@ -1,5 +1,13 @@
-import { fetchAcademicYears, fetchYearWorkGrades, fetchGPA, fetchCurrentCourses, fetchMyAccountInfo } from '../api.js';
-import { setToken, saveAccount, getSavedAccounts } from '../auth.js';
+import { checkUmsStatus, fetchAcademicYears, fetchYearWorkGrades, fetchGPA, fetchCurrentCourses, fetchMyAccountInfo } from '../api.js';
+import {
+    setToken,
+    saveAccount,
+    removeAccount,
+    getSavedAccounts,
+    isAuthenticated,
+    isPendingUmsVerification,
+    clearPendingUmsVerification
+} from '../auth.js';
 import { appState } from '../services/AppState.js';
 import { renderYearWorkGrades, renderSummerBreak } from '../components/YearWorkRenderer.js';
 import { renderGPA } from '../components/GPARenderer.js';
@@ -24,6 +32,15 @@ export class DashboardController {
         this.errorContainer = document.getElementById('error-container');
         this.errorMessage = document.getElementById('error-message');
         this.retryBtn = document.getElementById('retry-btn');
+
+        this.umsOfflineBanner = document.getElementById('ums-offline-banner');
+        this.umsOfflineBannerTitle = document.getElementById('ums-offline-banner-title');
+        this.umsOfflineBannerDesc = document.getElementById('ums-offline-banner-desc');
+        this.umsOfflineBannerTime = document.getElementById('ums-offline-banner-time');
+        this.umsOfflineRecheckBtn = document.getElementById('ums-offline-recheck-btn');
+        this.umsOfflineRecheckLabel = document.getElementById('ums-offline-recheck-label');
+        this.navUmsOfflinePill = document.getElementById('nav-ums-offline-pill');
+        this.navUmsOfflinePillText = document.getElementById('nav-ums-offline-pill-text');
 
         this.yearSelect = document.getElementById('year-select');
 
@@ -57,6 +74,380 @@ export class DashboardController {
         this.pendingCredentialsChanged = null;
         this.credentialsChangedPrompted = false;
         this.toastTimer = null;
+
+        this.umsOffline = false;
+        this.umsOfflineReason = null;
+        this.umsOfflineCheckedAt = null;
+        this.isRecheckingUms = false;
+        this.umsRecoveryTimer = null;
+        this.lastSilentRecoveryCheckAt = 0;
+        this.isAutoRecovering = false;
+    }
+
+    startUmsRecoveryWatcher() {
+        if (this.umsRecoveryTimer || !isAuthenticated()) return;
+        // Gently probe every 30s while app is visible and UMS is offline
+        this.umsRecoveryTimer = setInterval(() => {
+            if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+            if (!this.umsOffline || !isAuthenticated()) {
+                this.stopUmsRecoveryWatcher();
+                return;
+            }
+            this._checkUmsRecoverySilently();
+        }, 30000);
+    }
+
+    stopUmsRecoveryWatcher() {
+        if (this.umsRecoveryTimer) {
+            clearInterval(this.umsRecoveryTimer);
+            this.umsRecoveryTimer = null;
+        }
+    }
+
+    async _checkUmsRecoverySilently() {
+        if (!this.umsOffline || this.isRecheckingUms || this.isAutoRecovering || !isAuthenticated()) return;
+        const now = Date.now();
+        if (now - this.lastSilentRecoveryCheckAt < 15000) return;
+        this.lastSilentRecoveryCheckAt = now;
+
+        try {
+            const status = await checkUmsStatus(true);
+            if (!isAuthenticated()) return;
+            if (status && status.online) {
+                await this._handleUmsCameBackOnline(status, { silentTrigger: true });
+            } else if (status) {
+                this.umsOfflineReason = status.reason || this.umsOfflineReason || 'unreachable';
+                this.umsOfflineCheckedAt = status.checkedAt || new Date().toISOString();
+                this.syncUmsOfflineUI();
+            }
+        } catch (e) {
+            // Silent background check; ignore transient errors
+        }
+    }
+
+    /**
+     * Triggered when UMS transitions from offline -> online (either via background watcher or manual recheck).
+     * Automatically signs in with stored credentials and loads/updates data without disrupting Schedule/Settings.
+     */
+    async _handleUmsCameBackOnline(status, { silentTrigger = false } = {}) {
+        if (this.isAutoRecovering) return;
+        this.isAutoRecovering = true;
+
+        try {
+            const wasPendingVerification = isPendingUmsVerification();
+            this.setUmsOfflineState(false);
+
+            this.showToast(
+                wasPendingVerification
+                    ? 'عاد نظام UMS للعمل! جاري تسجيل الدخول ومزامنة بياناتك تلقائياً...'
+                    : (status?.slow
+                        ? 'عاد نظام UMS للعمل (الاستجابة بطيئة) — جاري تحديث البيانات...'
+                        : 'عاد نظام UMS للعمل! جاري تحديث البيانات...'),
+                'success',
+                3800
+            );
+
+            const isOnUmsTab = this._isUmsDependentTab(this.activeTabId);
+            const hasAnyCachedData = Boolean(
+                appState.cachedGPAData ||
+                appState.currentYearWorkGrades ||
+                appState.cachedYearWorkData.size > 0
+            );
+
+            // If user is on a UMS tab with no data yet, re-run full dashboard init cleanly
+            if (!hasAnyCachedData && isOnUmsTab) {
+                await this.initializeDashboard();
+                return;
+            }
+
+            // Otherwise sync in background (or in-place for active UMS tab) without yanking user off Schedule/Settings!
+            const selectedYear = this.yearSelect ? this.yearSelect.value : '';
+            let anyLiveSuccess = false;
+
+            await this.loadAcademicYears(true).catch(() => {});
+
+            const results = await Promise.allSettled([
+                this.loadYearWorkGrades(selectedYear, true),
+                this.loadGPA(true),
+                (async () => {
+                    const res = await fetchCurrentCourses(true);
+                    const data = await res.json();
+                    if (data.success && !data.fallback && !data.umsOffline) {
+                        appState.cachedCurrentCourses = data.data;
+                        appState.currentCoursesCacheTime = data.updatedAt;
+                        anyLiveSuccess = true;
+                    } else if (data.passwordResetRequired) {
+                        this.handlePasswordResetRequired(data);
+                    } else if (data.credentialsChanged) {
+                        this.handleCredentialsChanged(data);
+                    }
+                })()
+            ]);
+
+            if (results[0].status === 'fulfilled' || results[1].status === 'fulfilled') {
+                anyLiveSuccess = true;
+            }
+
+            if (this.activeTabId === 'predictor-tab') {
+                await this.loadPredictorData(true).catch(() => {});
+            } else if (this.activeTabId === 'analytics-tab') {
+                await this.loadAnalyticsData(true).catch(() => {});
+            }
+
+            const resolvedCurrentYear = this.resolveYearLabel('');
+            if (resolvedCurrentYear) {
+                appState.currentYearWorkLabel = resolvedCurrentYear;
+                if (Array.isArray(appState.currentYearWorkGrades?.terms) && appState.currentYearWorkGrades.terms.length > 0) {
+                    this.searchService.addYearWorkData(resolvedCurrentYear, appState.currentYearWorkGrades);
+                    appState.attemptedYearWorkYears.add(resolvedCurrentYear);
+                }
+            }
+
+            this.checkAndUnlockSearch();
+
+            if (!this.umsOffline && !this.pendingCredentialsChanged && !this.pendingPasswordReset) {
+                if (anyLiveSuccess) {
+                    clearPendingUmsVerification();
+                    if (wasPendingVerification) {
+                        this.showToast('تم تسجيل الدخول إلى UMS وجلب درجاتك بنجاح!', 'success', 4000);
+                    }
+                }
+                if (appState.cachedAcademicYears) {
+                    this.backgroundPrefetchRemainingYears();
+                }
+            }
+        } finally {
+            this.isAutoRecovering = false;
+            this.syncUmsOfflineUI();
+        }
+    }
+
+    _isUmsDependentTab(tabId) {
+        return ['year-work-tab', 'gpa-tab', 'predictor-tab', 'analytics-tab'].includes(tabId);
+    }
+
+    _getContainerIdForTab(tabId) {
+        switch (tabId) {
+            case 'year-work-tab': return 'grades-container';
+            case 'gpa-tab': return 'gpa-container';
+            case 'predictor-tab': return 'predictor-container';
+            case 'analytics-tab': return 'analytics-container';
+            default: return null;
+        }
+    }
+
+    _tabHasRenderedEmptyOfflineCard(tabId) {
+        const containerId = this._getContainerIdForTab(tabId);
+        if (!containerId) return false;
+        const container = document.getElementById(containerId);
+        return Boolean(container && container.querySelector('.ums-offline-empty-card'));
+    }
+
+    _formatOfflineCheckTime(isoStr) {
+        if (!isoStr) return '';
+        const date = new Date(isoStr);
+        if (isNaN(date.getTime())) return '';
+        return `آخر فحص: ${date.toLocaleTimeString('ar-EG', { hour: 'numeric', minute: 'numeric', hour12: true })}`;
+    }
+
+    setUmsOfflineState(isOffline, reason = 'unreachable', checkedAt = null) {
+        this.umsOffline = Boolean(isOffline);
+        if (this.umsOffline) {
+            this.umsOfflineReason = reason || this.umsOfflineReason || 'unreachable';
+            this.umsOfflineCheckedAt = checkedAt || new Date().toISOString();
+            this.startUmsRecoveryWatcher();
+        } else {
+            this.umsOfflineReason = null;
+            this.umsOfflineCheckedAt = null;
+            this.stopUmsRecoveryWatcher();
+        }
+        this.syncUmsOfflineUI();
+    }
+
+    syncUmsOfflineUI() {
+        const isDeviceOffline = this.umsOfflineReason === 'device_offline';
+        const pendingVerify = isPendingUmsVerification();
+
+        if (this.navUmsOfflinePill) {
+            this.navUmsOfflinePill.classList.toggle('hidden', !this.umsOffline);
+            if (this.navUmsOfflinePillText) {
+                this.navUmsOfflinePillText.textContent = isDeviceOffline ? 'لا يوجد إنترنت' : 'UMS متوقف';
+            }
+            this.navUmsOfflinePill.title = isDeviceOffline
+                ? 'لا يوجد اتصال بالإنترنت — اضغط لإعادة الفحص'
+                : 'نظام UMS الرسمي متوقف حالياً — اضغط لإعادة الفحص';
+        }
+
+        if (!this.umsOfflineBanner) return;
+
+        const shouldShowBanner = Boolean(
+            this.umsOffline &&
+            !this.isInitialLoading &&
+            this._isUmsDependentTab(this.activeTabId) &&
+            !this._tabHasRenderedEmptyOfflineCard(this.activeTabId)
+        );
+
+        this.umsOfflineBanner.classList.toggle('hidden', !shouldShowBanner);
+
+        if (shouldShowBanner) {
+            if (this.umsOfflineBannerTitle) {
+                this.umsOfflineBannerTitle.textContent = isDeviceOffline
+                    ? 'لا يوجد اتصال بالإنترنت حالياً'
+                    : (pendingVerify
+                        ? 'وضع الدخول غير المتصل — نظام UMS متوقف حالياً'
+                        : 'نظام UMS الرسمي متوقف حالياً (Offline)');
+            }
+            if (this.umsOfflineBannerDesc) {
+                this.umsOfflineBannerDesc.textContent = isDeviceOffline
+                    ? 'جهازك غير متصل بالإنترنت. يتم عرض آخر بيانات محفوظة على جهازك لحين عودة الاتصال.'
+                    : (pendingVerify
+                        ? 'تم حفظ بيانات دخولك بنجاح. يتم عرض البيانات المحفوظة حالياً، وسيتم تسجيل دخولك ومزامنة درجاتك تلقائياً فور عودة UMS للعمل.'
+                        : 'تعذر الاتصال بخوادم جامعة عين شمس (ums.asu.edu.eg). يتم عرض آخر بيانات محفوظة على جهازك تلقائياً دون انتظار الموقع.');
+            }
+            if (this.umsOfflineBannerTime) {
+                this.umsOfflineBannerTime.textContent = this._formatOfflineCheckTime(this.umsOfflineCheckedAt);
+            }
+        }
+    }
+
+    renderUmsOfflineEmptyState(containerId, reason = null) {
+        const container = document.getElementById(containerId);
+        if (!container) return;
+
+        const effectiveReason = reason || this.umsOfflineReason || 'unreachable';
+        const isDeviceOffline = effectiveReason === 'device_offline';
+        const pendingVerify = isPendingUmsVerification();
+        const hasCachedGPA = Boolean(appState.cachedGPAData && Array.isArray(appState.cachedGPAData.years) && appState.cachedGPAData.years.length > 0);
+        const showGpaShortcut = containerId === 'grades-container' && hasCachedGPA;
+
+        const badgeText = isDeviceOffline
+            ? 'لا يوجد اتصال بالإنترنت'
+            : (pendingVerify ? 'بانتظار عودة نظام UMS' : 'UMS غير متصل (Offline)');
+        const titleText = isDeviceOffline
+            ? 'لا يوجد اتصال بالإنترنت حالياً'
+            : 'نظام UMS الرسمي متوقف حالياً';
+        const bodyText = isDeviceOffline
+            ? 'جهازك غير متصل بالإنترنت ولا توجد بيانات محفوظة مسبقاً لهذا القسم. تحقق من الشبكة ثم أعد المحاولة.'
+            : (pendingVerify
+                ? 'تم حفظ بيانات تسجيل دخولك بنجاح. موقع UMS الرسمي (ums.asu.edu.eg) متوقف حالياً، وسيتم تسجيل دخولك وعرض درجاتك تلقائياً فور عودته للعمل — يمكنك استخدام الجدول والمواعيد وباقي المميزات الآن.'
+                : 'خوادم موقع UMS الرسمي (ums.asu.edu.eg) لا تستجيب حالياً ولا توجد بيانات محفوظة مسبقاً لهذا القسم. تم إيقاف الانتظار تلقائياً — يمكنك إعادة الفحص لاحقاً أو تصفح الأقسام المحفوظة والجدول.');
+
+        container.innerHTML = `
+            <div class="ums-offline-empty-card" role="status" aria-live="polite">
+                <div class="ums-offline-empty-icon" aria-hidden="true">
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="1" y1="1" x2="23" y2="23"></line>
+                        <path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"></path>
+                        <path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"></path>
+                        <path d="M10.71 5.05A16 16 0 0 1 22.58 9"></path>
+                        <path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"></path>
+                        <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+                        <line x1="12" y1="20" x2="12.01" y2="20"></line>
+                    </svg>
+                </div>
+                <div class="ums-offline-empty-badge">
+                    <span class="ums-offline-dot"></span>
+                    <span>${badgeText}</span>
+                </div>
+                <h3>${titleText}</h3>
+                <p>${bodyText}</p>
+                <div class="ums-offline-empty-actions">
+                    <button type="button" class="primary-btn ums-offline-card-retry-btn">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="23 4 23 10 17 10"></polyline>
+                            <polyline points="1 20 1 14 7 14"></polyline>
+                            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                        </svg>
+                        <span>إعادة فحص الاتصال</span>
+                    </button>
+                    ${showGpaShortcut ? `
+                        <button type="button" class="secondary-btn ums-offline-card-gpa-btn">
+                            عرض السجل الأكاديمي المحفوظ (GPA)
+                        </button>
+                    ` : ''}
+                    <button type="button" class="secondary-btn ums-offline-card-schedule-btn">
+                        فتح الجدول والمواعيد
+                    </button>
+                </div>
+            </div>
+        `;
+
+        const retryBtn = container.querySelector('.ums-offline-card-retry-btn');
+        if (retryBtn) {
+            retryBtn.addEventListener('click', () => this.recheckUmsStatus());
+        }
+        const gpaBtn = container.querySelector('.ums-offline-card-gpa-btn');
+        if (gpaBtn) {
+            gpaBtn.addEventListener('click', () => this.switchTab('gpa-tab'));
+        }
+        const scheduleBtn = container.querySelector('.ums-offline-card-schedule-btn');
+        if (scheduleBtn) {
+            scheduleBtn.addEventListener('click', () => this.switchTab('schedule-tab'));
+        }
+
+        this.syncUmsOfflineUI();
+    }
+
+    async recheckUmsStatus() {
+        if (this.isRecheckingUms) return;
+        this.isRecheckingUms = true;
+
+        const cardRetryBtns = Array.from(document.querySelectorAll('.ums-offline-card-retry-btn'));
+        if (this.umsOfflineRecheckBtn) {
+            this.umsOfflineRecheckBtn.disabled = true;
+            this.umsOfflineRecheckBtn.classList.add('spinning');
+        }
+        if (this.umsOfflineRecheckLabel) {
+            this.umsOfflineRecheckLabel.textContent = 'جاري الفحص...';
+        }
+        if (this.navUmsOfflinePill) {
+            this.navUmsOfflinePill.disabled = true;
+        }
+        cardRetryBtns.forEach((btn) => {
+            btn.disabled = true;
+            const span = btn.querySelector('span');
+            if (span) span.textContent = 'جاري الفحص...';
+        });
+
+        try {
+            const status = await checkUmsStatus(true);
+            if (!status || !status.online) {
+                const reason = status?.reason || 'unreachable';
+                this.setUmsOfflineState(true, reason, status?.checkedAt);
+                this.showToast(
+                    reason === 'device_offline'
+                        ? 'لا يزال جهازك غير متصل بالإنترنت'
+                        : 'نظام UMS الرسمي لا يزال متوقفاً حالياً',
+                    'warning',
+                    3500
+                );
+                return;
+            }
+
+            // UMS is back online!
+            await this._handleUmsCameBackOnline(status, { silentTrigger: false });
+        } catch (err) {
+            console.warn('Recheck UMS status failed:', err);
+            this.showToast('تعذر التحقق من حالة نظام UMS حالياً', 'warning');
+        } finally {
+            this.isRecheckingUms = false;
+            if (this.umsOfflineRecheckBtn) {
+                this.umsOfflineRecheckBtn.disabled = false;
+                this.umsOfflineRecheckBtn.classList.remove('spinning');
+            }
+            if (this.umsOfflineRecheckLabel) {
+                this.umsOfflineRecheckLabel.textContent = 'إعادة الفحص';
+            }
+            if (this.navUmsOfflinePill) {
+                this.navUmsOfflinePill.disabled = false;
+            }
+            cardRetryBtns.forEach((btn) => {
+                btn.disabled = false;
+                const span = btn.querySelector('span');
+                if (span) span.textContent = 'إعادة فحص الاتصال';
+            });
+            this.syncUmsOfflineUI();
+        }
     }
 
     /**
@@ -121,7 +512,8 @@ export class DashboardController {
 
     handleCredentialsChanged(payload = {}, forceOpen = false) {
         const username = this._resolveCurrentUsername(payload.username || payload.data?.username || '');
-        this.pendingCredentialsChanged = { username };
+        const wasPendingVerification = isPendingUmsVerification();
+        this.pendingCredentialsChanged = { username, wasPendingVerification };
 
         if (!this.updateCredentialsController) return;
         if (!forceOpen && (this.credentialsChangedPrompted || this.updateCredentialsController.isOpen)) {
@@ -131,11 +523,23 @@ export class DashboardController {
         this.credentialsChangedPrompted = true;
         this.updateCredentialsController.open({
             username,
-            onSuccess: async ({ token, username: resolvedUser, password }) => {
+            allowUsernameEdit: wasPendingVerification,
+            title: wasPendingVerification ? 'مراجعة بيانات الدخول في UMS' : null,
+            subtitle: wasPendingVerification
+                ? 'تعذر تسجيل الدخول في نظام <strong>UMS</strong> بالبيانات التي أدخلتها أثناء توقف الموقع. يرجى مراجعة اسم المستخدم وكلمة المرور لإكمال المزامنة وعرض درجاتك.'
+                : null,
+            onSuccess: async ({ token, username: resolvedUser, previousUsername, password }) => {
                 if (token) setToken(token);
+                if (previousUsername && resolvedUser && previousUsername !== resolvedUser) {
+                    removeAccount(previousUsername);
+                    if (this.scheduleController?.scheduleService) {
+                        this.scheduleController.scheduleService.migrateStudentIdAccount(previousUsername, resolvedUser);
+                    }
+                }
                 if (resolvedUser && password) {
                     saveAccount(resolvedUser, password);
                 }
+                clearPendingUmsVerification();
                 this.pendingCredentialsChanged = null;
                 this.credentialsChangedPrompted = false;
                 await this._handleAuthRecovered();
@@ -203,6 +607,7 @@ export class DashboardController {
                 if (finalUser && newPassword) {
                     saveAccount(finalUser, newPassword);
                 }
+                clearPendingUmsVerification();
                 this.pendingPasswordReset = null;
                 this.passwordResetPrompted = false;
                 await this._handlePasswordResetCompleted();
@@ -294,20 +699,50 @@ export class DashboardController {
                 try {
                     await this.loadYearWorkGrades(e.target.value);
                 } catch (error) {
-                    this.showError(error.message || 'حدث خطأ أثناء جلب الدرجات');
+                    if (!error?.isUmsOffline) {
+                        this.showError(error.message || 'حدث خطأ أثناء جلب الدرجات');
+                    }
                 }
             });
         }
 
         if (this.retryBtn) {
             this.retryBtn.addEventListener('click', () => {
-                if (this.activeTabId === 'gpa-tab') {
+                if (this.umsOffline) {
+                    this.recheckUmsStatus();
+                } else if (this.activeTabId === 'gpa-tab') {
                     this.switchTab('gpa-tab');
                 } else {
                     this.initializeDashboard();
                 }
             });
         }
+
+        if (this.umsOfflineRecheckBtn) {
+            this.umsOfflineRecheckBtn.addEventListener('click', () => this.recheckUmsStatus());
+        }
+
+        if (this.navUmsOfflinePill) {
+            this.navUmsOfflinePill.addEventListener('click', () => this.recheckUmsStatus());
+        }
+
+        window.addEventListener('offline', () => {
+            if (isAuthenticated()) {
+                this.setUmsOfflineState(true, 'device_offline');
+            }
+        });
+
+        window.addEventListener('online', () => {
+            if (this.umsOffline && isAuthenticated()) {
+                this._checkUmsRecoverySilently();
+            }
+        });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && this.umsOffline && isAuthenticated()) {
+                this._checkUmsRecoverySilently();
+            }
+        });
 
         const checkUpdateBtn = document.getElementById('check-update-btn');
         if (checkUpdateBtn) {
@@ -384,6 +819,7 @@ export class DashboardController {
         this.passwordResetPrompted = false;
         this.pendingCredentialsChanged = null;
         this.credentialsChangedPrompted = false;
+        this.setUmsOfflineState(false);
         if (appState.attemptedYearWorkYears) {
             appState.attemptedYearWorkYears.clear();
         }
@@ -409,6 +845,7 @@ export class DashboardController {
      */
     showLoader() {
         if (this.isInitialLoading) return;
+        if (!this._isUmsDependentTab(this.activeTabId)) return;
         if (this.loader) this.loader.classList.remove('hidden');
         if (this.errorContainer) this.errorContainer.classList.add('hidden');
         if (this.yearWorkTab) this.yearWorkTab.classList.add('hidden');
@@ -452,35 +889,79 @@ export class DashboardController {
     }
 
     /**
-     * Boots up dashboard and kicks off parallel requests for fast initialization with percentage loading bar.
-     * Each task is isolated so that one failure doesn't crash the entire dashboard.
+     * Boots up dashboard with a fast UMS reachability pre-flight check so users
+     * never get stuck at 25% waiting on a 100% offline UMS server.
+     * Supports first-time offline sign-in: lets users jump straight into Schedule
+     * and auto-signs into UMS once it comes back online.
      */
-    async initializeDashboard() {
+    async initializeDashboard(authMeta = {}) {
+        const isOfflineLogin = Boolean(authMeta && authMeta.offlineLogin);
         this.isInitialLoading = true;
         this.yearWorkSummerBreak = false;
-        
+
         const progressContainer = document.getElementById('loader-progress-container');
         const progressBar = document.getElementById('loader-progress-bar');
         const progressText = document.getElementById('loader-progress-text');
         const loaderTextElement = document.getElementById('loader-text');
-        
+
+        if (this.errorContainer) this.errorContainer.classList.add('hidden');
+        if (this.umsOfflineBanner) this.umsOfflineBanner.classList.add('hidden');
+        if (this.yearWorkTab) this.yearWorkTab.classList.add('hidden');
+        if (this.gpaTab) this.gpaTab.classList.add('hidden');
         if (this.loader) this.loader.classList.remove('hidden');
-        if (progressContainer) progressContainer.classList.remove('hidden');
+        if (progressContainer) progressContainer.classList.add('hidden');
         if (progressBar) progressBar.style.width = '0%';
         if (progressText) progressText.textContent = '0%';
-        if (loaderTextElement) loaderTextElement.textContent = 'جاري تهيئة البيانات...';
-        
+        if (loaderTextElement) {
+            loaderTextElement.textContent = isOfflineLogin
+                ? 'نظام UMS غير متصل — جاري تجهيز التطبيق...'
+                : 'جاري التحقق من اتصال نظام UMS...';
+        }
+
+        // Step 0: Fast reachability check (skipped when we JUST confirmed offline during login)
+        const umsStatus = isOfflineLogin
+            ? {
+                online: false,
+                slow: false,
+                reason: authMeta.umsOfflineReason || 'unreachable',
+                checkedAt: new Date().toISOString()
+            }
+            : await checkUmsStatus(false);
+        const preflightOffline = Boolean(umsStatus && umsStatus.online === false);
+
+        if (preflightOffline) {
+            this.umsOffline = true;
+            this.umsOfflineReason = umsStatus.reason || 'unreachable';
+            this.umsOfflineCheckedAt = umsStatus.checkedAt || new Date().toISOString();
+            this.startUmsRecoveryWatcher();
+            if (loaderTextElement) {
+                loaderTextElement.textContent = this.umsOfflineReason === 'device_offline'
+                    ? 'لا يوجد اتصال بالإنترنت — جاري عرض البيانات المحفوظة...'
+                    : 'نظام UMS غير متصل — جاري تحميل البيانات المحفوظة...';
+            }
+        } else {
+            this.setUmsOfflineState(false);
+            if (progressContainer) progressContainer.classList.remove('hidden');
+            if (loaderTextElement) {
+                loaderTextElement.textContent = umsStatus?.slow
+                    ? 'نظام UMS بطيء حالياً — جاري جلب البيانات...'
+                    : 'جاري جلب البيانات من نظام UMS...';
+            }
+        }
+
         let completed = 0;
         const total = 4;
         let task1Failed = false;
         let task2Failed = false;
         let task3Failed = false;
-        
+
         const updateProgress = () => {
             completed++;
-            const pct = Math.round((completed / total) * 100);
-            if (progressBar) progressBar.style.width = `${pct}%`;
-            if (progressText) progressText.textContent = `${pct}%`;
+            if (!preflightOffline) {
+                const pct = Math.round((completed / total) * 100);
+                if (progressBar) progressBar.style.width = `${pct}%`;
+                if (progressText) progressText.textContent = `${pct}%`;
+            }
         };
 
         // Task 1: Load Academic Years (needed for selector options)
@@ -501,8 +982,8 @@ export class DashboardController {
             } catch (err) {
                 console.warn('Year work grades fetch failed:', err);
                 task2Failed = true;
-                // If we are in summer break, show the summer banner instead of an error
-                if (this._isSummerBreak()) {
+                // Only show summer break if UMS is NOT offline
+                if (!this.umsOffline && !err?.isUmsOffline && this._isSummerBreak()) {
                     this.yearWorkSummerBreak = true;
                     renderSummerBreak('grades-container');
                 }
@@ -526,6 +1007,9 @@ export class DashboardController {
             try {
                 const response = await fetchCurrentCourses(false);
                 const data = await response.json();
+                if (data.umsOffline) {
+                    this.setUmsOfflineState(true, data.umsOfflineReason || 'unreachable');
+                }
                 if (data.success) {
                     appState.cachedCurrentCourses = data.data;
                     appState.currentCoursesCacheTime = data.updatedAt;
@@ -540,14 +1024,58 @@ export class DashboardController {
             updateProgress();
         })();
 
-        // Fire all tasks concurrently — none will throw
+        // Fire all tasks concurrently — when preflightOffline is true, the circuit breaker
+        // resolves all 4 from local cache or returns umsOffline immediately (< 20ms).
         await Promise.all([task1, task2, task3, task4]);
 
         this.isInitialLoading = false;
         this.hideLoader();
         if (progressContainer) progressContainer.classList.add('hidden');
 
-        // If both critical tasks (year work + GPA) failed, show error (unless password reset, credentials changed, or summer break handled it)
+        // Explicit UMS Offline handling: never leave user on a generic error or silent blank screen
+        if (this.umsOffline && !this.pendingPasswordReset && !this.pendingCredentialsChanged) {
+            if (task2Failed) {
+                this.renderUmsOfflineEmptyState('grades-container', this.umsOfflineReason);
+            }
+            if (task3Failed) {
+                this.renderUmsOfflineEmptyState('gpa-container', this.umsOfflineReason);
+            }
+
+            const resolvedCurrentYear = this.resolveYearLabel('');
+            if (resolvedCurrentYear) {
+                appState.currentYearWorkLabel = resolvedCurrentYear;
+                if (Array.isArray(appState.currentYearWorkGrades?.terms) && appState.currentYearWorkGrades.terms.length > 0) {
+                    this.searchService.addYearWorkData(resolvedCurrentYear, appState.currentYearWorkGrades);
+                    appState.attemptedYearWorkYears.add(resolvedCurrentYear);
+                }
+            }
+
+            this.checkAndUnlockSearch();
+
+            // First-time user signing in while UMS is offline with zero cached grades:
+            // open Schedule directly so they can immediately use UMS-independent features!
+            if (isOfflineLogin && task2Failed && task3Failed) {
+                this.showToast(
+                    'تم حفظ بياناتك — يمكنك استخدام الجدول الآن وسيتم تسجيل دخولك في UMS تلقائياً فور عودته',
+                    'warning',
+                    5000
+                );
+                await this.switchTab('schedule-tab');
+                return;
+            }
+
+            if (this.yearWorkTab) this.yearWorkTab.classList.remove('hidden');
+            this.syncUmsOfflineUI();
+            return;
+        }
+
+        // If we had pending offline verification and UMS just verified us cleanly, clear the flag!
+        if (isPendingUmsVerification() && (!task2Failed || !task3Failed) && !this.pendingCredentialsChanged && !this.pendingPasswordReset) {
+            clearPendingUmsVerification();
+            this.showToast('تم تسجيل الدخول إلى UMS ومزامنة بياناتك بنجاح!', 'success', 3500);
+        }
+
+        // If both critical tasks (year work + GPA) failed for non-offline reasons, show error
         if (task2Failed && task3Failed && !this.yearWorkSummerBreak && !this.pendingPasswordReset && !this.pendingCredentialsChanged) {
             this.showError('حدث خطأ أثناء جلب البيانات. تأكد من اتصالك بالإنترنت وأعد المحاولة.');
             return;
@@ -567,7 +1095,8 @@ export class DashboardController {
         }
 
         this.checkAndUnlockSearch();
-        if (!task1Failed) {
+        this.syncUmsOfflineUI();
+        if (!task1Failed && !this.umsOffline) {
             this.backgroundPrefetchRemainingYears();
         }
     }
@@ -629,6 +1158,7 @@ export class DashboardController {
      * Prefetches remaining historical academic years concurrently in the background for search indexing.
      */
     async backgroundPrefetchRemainingYears() {
+        if (this.umsOffline) return;
         if (appState.cachedAcademicYears && Array.isArray(appState.cachedAcademicYears)) {
             const yearsToFetch = appState.cachedAcademicYears.filter(
                 (year) => year && year.Value !== '' && !appState.cachedYearWorkData.has(year.Value)
@@ -637,6 +1167,7 @@ export class DashboardController {
             // Fetch in small parallel batches of 3 for fast indexing without overloading UMS
             const batchSize = 3;
             for (let i = 0; i < yearsToFetch.length; i += batchSize) {
+                if (this.umsOffline) break;
                 const batch = yearsToFetch.slice(i, i + batchSize);
                 await Promise.allSettled(batch.map((year) => this._fetchAndIndexAcademicYear(year)));
             }
@@ -678,6 +1209,11 @@ export class DashboardController {
 
         try {
             const data = await fetchAcademicYears(force);
+            if (data.umsOffline) {
+                this.setUmsOfflineState(true, data.umsOfflineReason || 'unreachable');
+            } else if (data.success && !data.cached && !data.fallback && this.umsOffline) {
+                this.setUmsOfflineState(false);
+            }
             if (data.success) {
                 if (data.passwordResetRequired) {
                     this.handlePasswordResetRequired(data);
@@ -889,6 +1425,12 @@ export class DashboardController {
             const coursesRes = await fetchCurrentCourses(force);
             const coursesData = await coursesRes.json();
 
+            if (data.umsOffline || coursesData.umsOffline) {
+                this.setUmsOfflineState(true, data.umsOfflineReason || coursesData.umsOfflineReason || 'unreachable');
+            } else if (data.success && coursesData.success && !data.fallback && !coursesData.fallback && (!data.cached || !coursesData.cached) && this.umsOffline) {
+                this.setUmsOfflineState(false);
+            }
+
             // Fetch GPA (needed for calculations)
             if (!appState.cachedGPAData) {
                 await this.loadGPA(force);
@@ -958,7 +1500,9 @@ export class DashboardController {
                 if (activeTargetId === 'predictor-tab') {
                     this.updateNavCacheInfo(appState.currentYearWorkCacheTime, () => this.loadPredictorData(true));
                     if (force) {
-                        if (data.fallback || coursesData.fallback) {
+                        if (data.umsOffline || coursesData.umsOffline) {
+                            this.showToast('نظام UMS الرسمي متوقف حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        } else if (data.fallback || coursesData.fallback) {
                             this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
                         } else if (!isBlocked) {
                             this.showToast(ywChanged || coursesChanged ? 'تم تحديث البيانات بنجاح' : 'البيانات محدثة بالفعل', ywChanged || coursesChanged ? 'success' : 'info');
@@ -970,7 +1514,22 @@ export class DashboardController {
                 if (activeTargetId === 'predictor-tab') {
                     if (this.predictorTab) this.predictorTab.classList.remove('hidden');
                 }
+                this.syncUmsOfflineUI();
             } else {
+                if (data.umsOffline || coursesData.umsOffline) {
+                    const reason = data.umsOfflineReason || coursesData.umsOfflineReason || 'unreachable';
+                    this.setUmsOfflineState(true, reason);
+                    if (hasExistingUI) {
+                        this.showToast('نظام UMS الرسمي متوقف حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                    } else {
+                        this.renderUmsOfflineEmptyState('predictor-container', reason);
+                    }
+                    this.hideLoader();
+                    if (activeTargetId === 'predictor-tab' && this.predictorTab) {
+                        this.predictorTab.classList.remove('hidden');
+                    }
+                    return;
+                }
                 if (data.passwordResetRequired || coursesData.passwordResetRequired) {
                     const resetPayload = data.passwordResetRequired ? data : coursesData;
                     await this._applyBlockBannerIfNeeded('predictor-container', resetPayload, hasExistingUI);
@@ -1079,6 +1638,12 @@ export class DashboardController {
             const accountRes = await fetchMyAccountInfo(force);
             const accountData = await accountRes.json();
 
+            if (accountData.umsOffline) {
+                this.setUmsOfflineState(true, accountData.umsOfflineReason || 'unreachable');
+            } else if (accountData.success && !accountData.cached && !accountData.fallback && this.umsOffline) {
+                this.setUmsOfflineState(false);
+            }
+
             if (accountData.success) {
                 const accountChanged = !this._isSameContent(prevAccount, accountData.data);
                 const gpaChanged = !this._isSameContent(prevGPA, appState.cachedGPAData);
@@ -1097,7 +1662,9 @@ export class DashboardController {
                 if (activeTargetId === 'analytics-tab') {
                     this.updateNavCacheInfo(appState.myAccountCacheTime, () => this.loadAnalyticsData(true));
                     if (force) {
-                        if (accountData.fallback) {
+                        if (accountData.umsOffline) {
+                            this.showToast('نظام UMS الرسمي متوقف حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        } else if (accountData.fallback) {
                             this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
                         } else if (!accountData.credentialsChanged && !accountData.passwordResetRequired) {
                             this.showToast(accountChanged || gpaChanged ? 'تم تحديث البيانات بنجاح' : 'البيانات محدثة بالفعل', accountChanged || gpaChanged ? 'success' : 'info');
@@ -1109,7 +1676,27 @@ export class DashboardController {
                 if (activeTargetId === 'analytics-tab') {
                     if (this.analyticsTab) this.analyticsTab.classList.remove('hidden');
                 }
+                this.syncUmsOfflineUI();
             } else {
+                if (accountData.umsOffline) {
+                    const reason = accountData.umsOfflineReason || 'unreachable';
+                    this.setUmsOfflineState(true, reason);
+                    if (hasExistingUI) {
+                        this.showToast('نظام UMS الرسمي متوقف حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                    } else if (appState.cachedGPAData) {
+                        // Even if MyAccount isn't cached, render analytics from cached GPA!
+                        const module = await import('../components/AnalyticsRenderer.js');
+                        module.renderAnalytics('analytics-container', appState.cachedGPAData, appState.cachedMyAccount || { levelText: null });
+                        this.syncUmsOfflineUI();
+                    } else {
+                        this.renderUmsOfflineEmptyState('analytics-container', reason);
+                    }
+                    this.hideLoader();
+                    if (activeTargetId === 'analytics-tab' && this.analyticsTab) {
+                        this.analyticsTab.classList.remove('hidden');
+                    }
+                    return;
+                }
                 if (accountData.passwordResetRequired) {
                     await this._applyBlockBannerIfNeeded('analytics-container', accountData, hasExistingUI);
                     this.hideLoader();
@@ -1185,6 +1772,7 @@ export class DashboardController {
                 this.updateNavCacheInfo(appState.yearWorkCacheTime, () => this.loadYearWorkGrades(yearId, true));
                 if (this.yearWorkTab) this.yearWorkTab.classList.remove('hidden');
             }
+            this.syncUmsOfflineUI();
             return;
         }
 
@@ -1209,6 +1797,12 @@ export class DashboardController {
         try {
             const response = await fetchYearWorkGrades(yearId, force);
             const data = await response.json();
+
+            if (data.umsOffline) {
+                this.setUmsOfflineState(true, data.umsOfflineReason || 'unreachable');
+            } else if (data.success && !data.cached && !data.fallback && this.umsOffline) {
+                this.setUmsOfflineState(false);
+            }
 
             if (data.success) {
                 if ((!Array.isArray(data.data?.terms) || data.data.terms.length === 0) && Array.isArray(prevCached?.data?.terms) && prevCached.data.terms.length > 0) {
@@ -1270,7 +1864,9 @@ export class DashboardController {
                 if (activeTargetId === 'year-work-tab') {
                     this.updateNavCacheInfo(appState.yearWorkCacheTime, () => this.loadYearWorkGrades(yearId, true));
                     if (force) {
-                        if (data.fallback) {
+                        if (data.umsOffline) {
+                            this.showToast('نظام UMS الرسمي متوقف حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        } else if (data.fallback) {
                             this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
                         } else if (!isBlocked) {
                             this.showToast(contentChanged ? 'تم تحديث البيانات بنجاح' : 'البيانات محدثة بالفعل', contentChanged ? 'success' : 'info');
@@ -1283,7 +1879,28 @@ export class DashboardController {
                 if (activeTargetId === 'year-work-tab') {
                     if (this.yearWorkTab) this.yearWorkTab.classList.remove('hidden');
                 }
+                this.syncUmsOfflineUI();
             } else {
+                if (data.umsOffline) {
+                    const reason = data.umsOfflineReason || 'unreachable';
+                    this.setUmsOfflineState(true, reason);
+                    if (hasExistingUI) {
+                        this.showToast('نظام UMS الرسمي متوقف حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        this.hideLoader();
+                        if (activeTargetId === 'year-work-tab' && this.yearWorkTab) {
+                            this.yearWorkTab.classList.remove('hidden');
+                        }
+                        return;
+                    }
+                    this.renderUmsOfflineEmptyState('grades-container', reason);
+                    this.hideLoader();
+                    if (activeTargetId === 'year-work-tab' && this.yearWorkTab) {
+                        this.yearWorkTab.classList.remove('hidden');
+                    }
+                    const offlineErr = new Error(data.error || 'نظام UMS الرسمي متوقف حالياً.');
+                    offlineErr.isUmsOffline = true;
+                    throw offlineErr;
+                }
                 if (data.passwordResetRequired) {
                     await this._applyBlockBannerIfNeeded('grades-container', data, hasExistingUI);
                     this.hideLoader();
@@ -1323,6 +1940,9 @@ export class DashboardController {
                     this.yearWorkTab.classList.remove('hidden');
                 }
                 return;
+            }
+            if (error?.isUmsOffline) {
+                throw error;
             }
             if (gradesContainer) {
                 const isAr = (localStorage.getItem('ums_culture') || 'ar') === 'ar';
@@ -1373,6 +1993,7 @@ export class DashboardController {
             if (activeTargetId === 'gpa-tab') {
                 if (this.gpaTab) this.gpaTab.classList.remove('hidden');
             }
+            this.syncUmsOfflineUI();
             return;
         }
 
@@ -1397,6 +2018,12 @@ export class DashboardController {
         try {
             const response = await fetchGPA(force);
             const data = await response.json();
+
+            if (data.umsOffline) {
+                this.setUmsOfflineState(true, data.umsOfflineReason || 'unreachable');
+            } else if (data.success && !data.cached && !data.fallback && this.umsOffline) {
+                this.setUmsOfflineState(false);
+            }
 
             if (data.success) {
                 if ((!Array.isArray(data.data?.years) || data.data.years.length === 0) && Array.isArray(prevGPA?.years) && prevGPA.years.length > 0) {
@@ -1440,7 +2067,9 @@ export class DashboardController {
                 if (activeTargetId === 'gpa-tab') {
                     this.updateNavCacheInfo(appState.gpaCacheTime, () => this.loadGPA(true));
                     if (force) {
-                        if (data.fallback) {
+                        if (data.umsOffline) {
+                            this.showToast('نظام UMS الرسمي متوقف حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        } else if (data.fallback) {
                             this.showToast('تعذر التحديث من UMS حالياً — يتم عرض البيانات المحفوظة', 'warning');
                         } else if (!isBlocked) {
                             this.showToast(contentChanged ? 'تم تحديث السجل الأكاديمي بنجاح' : 'السجل الأكاديمي محدث بالفعل', contentChanged ? 'success' : 'info');
@@ -1452,7 +2081,28 @@ export class DashboardController {
                 if (activeTargetId === 'gpa-tab') {
                     if (this.gpaTab) this.gpaTab.classList.remove('hidden');
                 }
+                this.syncUmsOfflineUI();
             } else {
+                if (data.umsOffline) {
+                    const reason = data.umsOfflineReason || 'unreachable';
+                    this.setUmsOfflineState(true, reason);
+                    if (hasExistingUI) {
+                        this.showToast('نظام UMS الرسمي متوقف حالياً — يتم عرض البيانات المحفوظة', 'warning');
+                        this.hideLoader();
+                        if (activeTargetId === 'gpa-tab' && this.gpaTab) {
+                            this.gpaTab.classList.remove('hidden');
+                        }
+                        return;
+                    }
+                    this.renderUmsOfflineEmptyState('gpa-container', reason);
+                    this.hideLoader();
+                    if (activeTargetId === 'gpa-tab' && this.gpaTab) {
+                        this.gpaTab.classList.remove('hidden');
+                    }
+                    const offlineErr = new Error(data.error || 'نظام UMS الرسمي متوقف حالياً.');
+                    offlineErr.isUmsOffline = true;
+                    throw offlineErr;
+                }
                 if (data.passwordResetRequired) {
                     await this._applyBlockBannerIfNeeded('gpa-container', data, hasExistingUI);
                     this.hideLoader();
@@ -1647,7 +2297,13 @@ export class DashboardController {
         if (targetId === 'year-work-tab') {
             const container = document.getElementById('grades-container');
             if (container && container.children.length === 0) {
-                await this.loadYearWorkGrades(this.yearSelect ? this.yearSelect.value : '');
+                try {
+                    await this.loadYearWorkGrades(this.yearSelect ? this.yearSelect.value : '');
+                } catch (err) {
+                    if (!err?.isUmsOffline) {
+                        this.showError(err.message || 'حدث خطأ أثناء جلب الدرجات');
+                    }
+                }
             } else {
                 if (this.yearWorkTab) this.yearWorkTab.classList.remove('hidden');
                 this.updateNavCacheInfo(appState.yearWorkCacheTime, () => this.loadYearWorkGrades(this.yearSelect ? this.yearSelect.value : '', true));
@@ -1655,7 +2311,13 @@ export class DashboardController {
         } else if (targetId === 'gpa-tab') {
             const container = document.getElementById('gpa-container');
             if (container && container.children.length === 0) {
-                await this.loadGPA();
+                try {
+                    await this.loadGPA();
+                } catch (err) {
+                    if (!err?.isUmsOffline) {
+                        this.showError(err.message || 'حدث خطأ أثناء جلب السجل الأكاديمي');
+                    }
+                }
             } else {
                 if (this.gpaTab) this.gpaTab.classList.remove('hidden');
                 this.updateNavCacheInfo(appState.gpaCacheTime, () => this.loadGPA(true));
@@ -1681,5 +2343,7 @@ export class DashboardController {
                 window.scrollTo({ top: 0, behavior: 'smooth' });
             }
         }
+
+        this.syncUmsOfflineUI();
     }
 }

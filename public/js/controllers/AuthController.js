@@ -1,5 +1,12 @@
-import { loginAPI } from '../api.js';
-import { setToken, removeToken, isAuthenticated, saveAccount } from '../auth.js';
+import { loginAPI, checkUmsStatus } from '../api.js';
+import {
+    setToken,
+    removeToken,
+    isAuthenticated,
+    saveAccount,
+    setPendingUmsVerification,
+    clearPendingUmsVerification
+} from '../auth.js';
 import { appState } from '../services/AppState.js';
 import { Dialog } from '../utils/Dialog.js';
 
@@ -23,9 +30,39 @@ export class AuthController {
         this.btnText = this.loginBtn?.querySelector('.btn-text');
         this.btnLoader = this.loginBtn?.querySelector('.btn-loader');
         this.loginError = document.getElementById('login-error');
+        this.loginOfflineNotice = document.getElementById('login-ums-offline-notice');
+        this.loginOfflineNoticeTitle = document.getElementById('login-ums-offline-notice-title');
+        this.loginOfflineNoticeDesc = document.getElementById('login-ums-offline-notice-desc');
 
         this.logoutBtn = document.getElementById('logout-btn');
         this.settingsLogoutBtn = document.getElementById('settings-logout-btn');
+    }
+
+    async _probeUmsForLoginNotice() {
+        if (!this.loginOfflineNotice) return;
+        try {
+            const status = await checkUmsStatus(false);
+            // Ignore result if user already navigated into dashboard
+            if (!this.loginView || this.loginView.classList.contains('hidden')) return;
+            if (status && status.online === false) {
+                const isDeviceOffline = status.reason === 'device_offline';
+                if (this.loginOfflineNoticeTitle) {
+                    this.loginOfflineNoticeTitle.textContent = isDeviceOffline
+                        ? 'لا يوجد اتصال بالإنترنت حالياً'
+                        : 'نظام UMS الرسمي متوقف حالياً';
+                }
+                if (this.loginOfflineNoticeDesc) {
+                    this.loginOfflineNoticeDesc.textContent = isDeviceOffline
+                        ? 'يمكنك تسجيل الدخول الآن لاستخدام البيانات المحفوظة، وسيتم تسجيل دخولك في UMS تلقائياً فور عودة الاتصال.'
+                        : 'يمكنك تسجيل الدخول الآن لاستخدام الجدول والمواعيد وباقي المميزات. سيتم حفظ بياناتك وتسجيل دخولك في UMS تلقائياً فور عودته للعمل.';
+                }
+                this.loginOfflineNotice.classList.remove('hidden');
+            } else {
+                this.loginOfflineNotice.classList.add('hidden');
+            }
+        } catch (e) {
+            // Non-blocking UI hint; ignore probe errors
+        }
     }
 
     /**
@@ -87,8 +124,13 @@ export class AuthController {
         const passwordInput = document.getElementById('password');
         if (!usernameInput || !passwordInput) return;
 
-        const username = usernameInput.value;
+        const username = usernameInput.value.trim();
         const password = passwordInput.value;
+
+        if (!username || !password) {
+            this.showLoginError('يرجى إدخال اسم المستخدم وكلمة المرور.', false);
+            return;
+        }
 
         if (this.btnText) this.btnText.classList.add('hidden');
         if (this.btnLoader) this.btnLoader.classList.remove('hidden');
@@ -96,13 +138,25 @@ export class AuthController {
         if (this.loginError) this.loginError.classList.add('hidden');
 
         try {
-            const data = await loginAPI(username, password);
+            const data = await loginAPI(username, password, { allowOffline: true });
 
             if (data.success) {
+                const resolvedUsername = data.username || username;
                 setToken(data.token);
-                saveAccount(username, password);
+                saveAccount(resolvedUsername, password);
+                if (data.offlineLogin || data.pendingVerification) {
+                    setPendingUmsVerification(resolvedUsername);
+                } else {
+                    clearPendingUmsVerification();
+                }
                 this.showDashboard();
-                if (this.onAuthSuccess) this.onAuthSuccess();
+                if (this.onAuthSuccess) {
+                    this.onAuthSuccess({
+                        offlineLogin: Boolean(data.offlineLogin),
+                        pendingVerification: Boolean(data.pendingVerification),
+                        umsOfflineReason: data.umsOfflineReason || null
+                    });
+                }
             } else if (data.passwordResetRequired && this.passwordResetController) {
                 this.passwordResetController.open({
                     resetSessionId: data.resetSessionId || null,
@@ -117,16 +171,22 @@ export class AuthController {
                             saveAccount(finalUser, newPassword);
                             if (passwordInput) passwordInput.value = newPassword;
                         }
+                        clearPendingUmsVerification();
                         if (this.savedAccountsController) this.savedAccountsController.render();
                         this.showDashboard();
                         if (this.onAuthSuccess) this.onAuthSuccess();
                     }
                 });
+            } else if (data.umsOffline) {
+                const offlineMsg = data.umsOfflineReason === 'device_offline'
+                    ? 'لا يوجد اتصال بالإنترنت حالياً. تحقق من الشبكة ثم أعد المحاولة.'
+                    : 'نظام UMS الرسمي (ums.asu.edu.eg) متوقف حالياً ولا يستجيب — لم يتم رفض بياناتك، يرجى المحاولة لاحقاً عند عودة الموقع للعمل.';
+                this.showLoginError(offlineMsg, true);
             } else {
-                this.showLoginError(data.error);
+                this.showLoginError(data.error, false);
             }
         } catch (err) {
-            this.showLoginError('تعذر الاتصال بالخادم. الرجاء المحاولة لاحقاً.');
+            this.showLoginError('تعذر الاتصال بالخادم. الرجاء المحاولة لاحقاً.', false);
         } finally {
             if (this.btnText) this.btnText.classList.remove('hidden');
             if (this.btnLoader) this.btnLoader.classList.add('hidden');
@@ -166,7 +226,9 @@ export class AuthController {
         if (this.loginView) this.loginView.classList.remove('hidden');
         if (this.dashboardView) this.dashboardView.classList.add('hidden');
         if (this.topNavbar) this.topNavbar.classList.add('hidden');
+        if (this.loginOfflineNotice) this.loginOfflineNotice.classList.add('hidden');
         if (this.savedAccountsController) this.savedAccountsController.render();
+        this._probeUmsForLoginNotice();
     }
 
     /**
@@ -174,6 +236,7 @@ export class AuthController {
      */
     showDashboard() {
         if (this.loginView) this.loginView.classList.add('hidden');
+        if (this.loginOfflineNotice) this.loginOfflineNotice.classList.add('hidden');
         if (this.dashboardView) this.dashboardView.classList.remove('hidden');
         if (this.topNavbar) this.topNavbar.classList.remove('hidden');
     }
@@ -181,9 +244,10 @@ export class AuthController {
     /**
      * Displays validation/API auth error message.
      */
-    showLoginError(msg) {
+    showLoginError(msg, isUmsOffline = false) {
         if (this.loginError) {
             this.loginError.textContent = msg;
+            this.loginError.classList.toggle('ums-offline-error', Boolean(isUmsOffline));
             this.loginError.classList.remove('hidden');
         }
     }

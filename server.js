@@ -36,8 +36,40 @@ const authenticateToken = (req, res, next) => {
 
 // In-memory session cookie store to preserve anti-forgery tokens across GET/POST requests
 const sessionCookiesMap = new Map();
+const inFlightLogins = new Map(); // username -> Promise<string>
 const pendingPasswordResets = new Map(); // resetSessionId -> { username, currentPassword, cookies, resetInfo, createdAt }
 const userResetSessionMap = new Map(); // username -> resetSessionId
+
+const getUmsOfflineMessage = (lang = 'ar', reason = 'unreachable') => {
+    const isAr = lang === 'ar';
+    if (reason === 'dns_error') {
+        return isAr
+            ? 'تعذر الوصول إلى موقع نظام UMS الرسمي (ums.asu.edu.eg). تحقق من اتصالك بالإنترنت أو حاول لاحقاً.'
+            : 'Unable to reach official UMS (ums.asu.edu.eg). Please check your internet connection or try again later.';
+    }
+    return isAr
+        ? 'نظام UMS الرسمي (ums.asu.edu.eg) متوقف حالياً ولا يستجيب. يرجى المحاولة لاحقاً عند عودة الموقع للعمل.'
+        : 'The official UMS (ums.asu.edu.eg) is currently offline and not responding. Please try again later.';
+};
+
+// --- UMS REACHABILITY / HEALTH ENDPOINT ---
+app.get('/api/ums-status', async (req, res) => {
+    const force = req.query.force === 'true';
+    try {
+        const status = await umsClient.checkUmsReachability({ force });
+        res.json({ success: true, ...status });
+    } catch (error) {
+        res.json({
+            success: true,
+            online: false,
+            slow: false,
+            reason: error.reason || 'unreachable',
+            statusCode: error.statusCode || null,
+            latencyMs: 0,
+            checkedAt: new Date().toISOString()
+        });
+    }
+});
 
 const cleanupExpiredPasswordResets = () => {
     const now = Date.now();
@@ -92,16 +124,44 @@ const getPasswordResetPayloadForUser = (error, username) => {
 
 // --- AUTHENTICATION ENDPOINT ---
 app.post('/api/login', async (req, res) => {
-    const { username, password } = req.body;
+    const { username, password, allowOffline = true } = req.body || {};
+    const trimmedUsername = typeof username === 'string' ? username.trim() : '';
 
-    if (!username || !password) {
+    if (!trimmedUsername || !password) {
         return res.status(400).json({ success: false, error: 'Username and password are required.' });
+    }
+
+    const completeOfflineLogin = (reason = 'unreachable') => {
+        const stmt = db.prepare(`
+            INSERT INTO users (username, password)
+            VALUES (?, ?)
+            ON CONFLICT(username) DO UPDATE SET password = excluded.password
+        `);
+        stmt.run(trimmedUsername, password);
+        sessionCookiesMap.delete(trimmedUsername);
+
+        const token = jwt.sign({ username: trimmedUsername }, JWT_SECRET, { expiresIn: '7d' });
+        return res.json({
+            success: true,
+            token,
+            username: trimmedUsername,
+            offlineLogin: true,
+            pendingVerification: true,
+            umsOffline: true,
+            umsOfflineReason: reason || 'unreachable'
+        });
+    };
+
+    if (allowOffline !== false && umsClient.isUmsKnownOffline()) {
+        const snap = umsClient.getUmsHealthSnapshot();
+        console.log(`Offline login granted immediately for ${trimmedUsername} (UMS known offline: ${snap.reason})`);
+        return completeOfflineLogin(snap.reason || 'unreachable');
     }
 
     try {
         // Attempt live login with UMS to verify credentials
-        const initialCookies = await umsClient.loginToUMS(username, password);
-        sessionCookiesMap.set(username, { cookies: umsClient.mergeCookies(initialCookies, null), time: Date.now() });
+        const initialCookies = await umsClient.loginToUMS(trimmedUsername, password);
+        sessionCookiesMap.set(trimmedUsername, { cookies: umsClient.mergeCookies(initialCookies, null), time: Date.now() });
 
         // If successful, upsert the credentials in SQLite
         const stmt = db.prepare(`
@@ -109,16 +169,16 @@ app.post('/api/login', async (req, res) => {
             VALUES (?, ?)
             ON CONFLICT(username) DO UPDATE SET password = excluded.password
         `);
-        stmt.run(username, password);
+        stmt.run(trimmedUsername, password);
 
         // Generate JWT token
-        const token = jwt.sign({ username }, JWT_SECRET, { expiresIn: '7d' });
+        const token = jwt.sign({ username: trimmedUsername }, JWT_SECRET, { expiresIn: '7d' });
 
-        res.json({ success: true, token });
+        res.json({ success: true, token, username: trimmedUsername });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
             const payload = storePendingPasswordReset({
-                username,
+                username: trimmedUsername,
                 currentPassword: password,
                 cookies: error.cookies,
                 resetInfo: error.resetInfo
@@ -129,8 +189,27 @@ app.post('/api/login', async (req, res) => {
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
         }
+        if (error.code === 'UMS_OFFLINE') {
+            if (allowOffline !== false) {
+                console.warn(`UMS offline during login for ${trimmedUsername} — granting offline login (${error.reason})`);
+                return completeOfflineLogin(error.reason);
+            }
+            console.warn('Login aborted (strict online verification) — UMS is offline:', error.reason);
+            return res.status(503).json({
+                success: false,
+                umsOffline: true,
+                umsOfflineReason: error.reason || 'unreachable',
+                error: error.message || getUmsOfflineMessage('ar', error.reason)
+            });
+        }
+        if (error.code === 'INVALID_CREDENTIALS') {
+            return res.status(401).json({
+                success: false,
+                error: error.message || 'اسم المستخدم أو كلمة المرور غير صحيحة.'
+            });
+        }
         console.error('Login Error:', error.message);
-        res.status(401).json({ success: false, error: 'Invalid credentials or UMS unavailable.' });
+        res.status(401).json({ success: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة، أو تعذر الاتصال بنظام UMS.' });
     }
 });
 
@@ -253,6 +332,14 @@ app.post('/api/reset-password', async (req, res) => {
             }
         });
     } catch (error) {
+        if (error.code === 'UMS_OFFLINE') {
+            return res.status(503).json({
+                success: false,
+                umsOffline: true,
+                umsOfflineReason: error.reason || 'unreachable',
+                error: error.message || getUmsOfflineMessage('ar', error.reason)
+            });
+        }
         console.error('Reset Password Error:', error.message);
         return res.status(500).json({
             success: false,
@@ -286,21 +373,58 @@ const mergeCookieStrings = (oldCookies, setCookieHeader) => {
     return Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
 };
 
-// Helper function to get valid cookies for a user
+// Helper function to get valid cookies for a user (with concurrent login coalescing)
 const getValidCookies = async (username, forceRelogin = false) => {
     const cached = sessionCookiesMap.get(username);
     if (!forceRelogin && cached && (Date.now() - cached.time < 15 * 60 * 1000)) {
         return cached.cookies;
     }
 
+    if (!forceRelogin && inFlightLogins.has(username)) {
+        return inFlightLogins.get(username);
+    }
+
     const userRecord = db.prepare('SELECT password FROM users WHERE username = ?').get(username);
     if (!userRecord) {
         throw new Error('User credentials not found. Please log in again.');
     }
-    const rawCookies = await umsClient.loginToUMS(username, userRecord.password);
-    const cleanCookies = mergeCookieStrings(rawCookies, null);
-    sessionCookiesMap.set(username, { cookies: cleanCookies, time: Date.now() });
-    return cleanCookies;
+
+    const loginPromise = (async () => {
+        try {
+            const rawCookies = await umsClient.loginToUMS(username, userRecord.password);
+            const cleanCookies = mergeCookieStrings(rawCookies, null);
+            sessionCookiesMap.set(username, { cookies: cleanCookies, time: Date.now() });
+            return cleanCookies;
+        } finally {
+            if (inFlightLogins.get(username) === loginPromise) {
+                inFlightLogins.delete(username);
+            }
+        }
+    })();
+
+    inFlightLogins.set(username, loginPromise);
+    return loginPromise;
+};
+
+const respondUmsOfflineWithCache = (res, cacheRecord, isMeaningfulFn, lang = 'ar', reason = 'unreachable') => {
+    const parsed = safeParseJson(cacheRecord?.data);
+    if (parsed && (!isMeaningfulFn || isMeaningfulFn(parsed))) {
+        return res.json({
+            success: true,
+            data: parsed,
+            cached: true,
+            fallback: true,
+            umsOffline: true,
+            umsOfflineReason: reason,
+            updatedAt: cacheRecord.updated_at
+        });
+    }
+    return res.status(503).json({
+        success: false,
+        umsOffline: true,
+        umsOfflineReason: reason,
+        error: getUmsOfflineMessage(lang, reason)
+    });
 };
 
 const getCulturedCookies = (cookies, lang) => {
@@ -459,6 +583,11 @@ app.get('/api/academic-years', authenticateToken, async (req, res) => {
             }
         }
 
+        if (!force && umsClient.isUmsKnownOffline()) {
+            const snap = umsClient.getUmsHealthSnapshot();
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulAcademicYears, lang, snap.reason || 'unreachable');
+        }
+
         console.log(`Cache miss for academic years for ${cacheKey}. Fetching from UMS...`);
         const cookies = await getValidCookies(username);
         const culturedCookies = getCulturedCookies(cookies, lang);
@@ -481,6 +610,10 @@ app.get('/api/academic-years', authenticateToken, async (req, res) => {
         }
         if (error.code === 'INVALID_CREDENTIALS') {
             return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulAcademicYears);
+        }
+        if (error.code === 'UMS_OFFLINE') {
+            console.warn(`UMS offline while fetching academic years for ${cacheKey}:`, error.reason);
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulAcademicYears, lang, error.reason);
         }
         console.error(`Error fetching academic years for ${cacheKey}:`, error.message);
         const parsed = safeParseJson(cacheRecord?.data);
@@ -521,6 +654,11 @@ app.get('/api/grades/year-work', authenticateToken, async (req, res) => {
                 console.log(`Serving cached year work grades for ${cacheKey}`);
                 return res.json({ success: true, data: parsedCache, cached: true, updatedAt: cacheRecord.updated_at });
             }
+        }
+
+        if (!force && umsClient.isUmsKnownOffline()) {
+            const snap = umsClient.getUmsHealthSnapshot();
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulYearWork, lang, snap.reason || 'unreachable');
         }
 
         console.log(`Cache miss for ${cacheKey}. Scraping from UMS...`);
@@ -577,6 +715,14 @@ app.get('/api/grades/year-work', authenticateToken, async (req, res) => {
                 cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
             }
             return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulYearWork);
+        }
+        if (error.code === 'UMS_OFFLINE') {
+            console.warn(`UMS offline while fetching year work grades for ${username}:`, error.reason);
+            let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+            if (!cacheRecord && lang === 'ar') {
+                cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
+            }
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulYearWork, lang, error.reason);
         }
         console.error(`Error fetching year work grades for ${username}:`, error.message);
         
@@ -636,6 +782,11 @@ app.get('/api/grades/gpa', authenticateToken, async (req, res) => {
             }
         }
 
+        if (!force && umsClient.isUmsKnownOffline()) {
+            const snap = umsClient.getUmsHealthSnapshot();
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulGPA, lang, snap.reason || 'unreachable');
+        }
+
         console.log(`Cache miss for ${cacheKey}. Scraping from UMS...`);
         const cookies = await getValidCookies(username);
         const culturedCookies = getCulturedCookies(cookies, lang);
@@ -691,6 +842,14 @@ app.get('/api/grades/gpa', authenticateToken, async (req, res) => {
             }
             return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulGPA);
         }
+        if (error.code === 'UMS_OFFLINE') {
+            console.warn(`UMS offline while fetching GPA for ${username}:`, error.reason);
+            let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
+            if (!cacheRecord && lang === 'ar') {
+                cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
+            }
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulGPA, lang, error.reason);
+        }
         console.error(`Error fetching GPA for ${username}:`, error.message);
 
         let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
@@ -733,6 +892,11 @@ app.get('/api/grades/current-courses', authenticateToken, async (req, res) => {
             }
         }
 
+        if (!force && umsClient.isUmsKnownOffline()) {
+            const snap = umsClient.getUmsHealthSnapshot();
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulCourses, lang, snap.reason || 'unreachable');
+        }
+
         console.log(`Cache miss for ${cacheKey}. Scraping from UMS...`);
         const cookies = await getValidCookies(username);
         const culturedCookies = getCulturedCookies(cookies, lang);
@@ -755,6 +919,10 @@ app.get('/api/grades/current-courses', authenticateToken, async (req, res) => {
         }
         if (error.code === 'INVALID_CREDENTIALS') {
             return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulCourses);
+        }
+        if (error.code === 'UMS_OFFLINE') {
+            console.warn(`UMS offline while fetching current courses for ${username}:`, error.reason);
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulCourses, lang, error.reason);
         }
         console.error(`Error fetching current courses for ${username}:`, error.message);
         const parsed = safeParseJson(cacheRecord?.data);
@@ -784,6 +952,11 @@ app.get('/api/grades/my-account', authenticateToken, async (req, res) => {
             }
         }
 
+        if (!force && umsClient.isUmsKnownOffline()) {
+            const snap = umsClient.getUmsHealthSnapshot();
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulMyAccount, lang, snap.reason || 'unreachable');
+        }
+
         const cookies = await getValidCookies(username);
         const culturedCookies = getCulturedCookies(cookies, lang);
         const accountData = await gradesService.fetchMyAccountInfo(culturedCookies);
@@ -805,6 +978,10 @@ app.get('/api/grades/my-account', authenticateToken, async (req, res) => {
         }
         if (error.code === 'INVALID_CREDENTIALS') {
             return buildCredentialsChangedResponse(res, username, cacheRecord, isMeaningfulMyAccount);
+        }
+        if (error.code === 'UMS_OFFLINE') {
+            console.warn(`UMS offline while fetching my account for ${username}:`, error.reason);
+            return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulMyAccount, lang, error.reason);
         }
         console.error(`Error fetching my account for ${username}:`, error.message);
         const parsed = safeParseJson(cacheRecord?.data);
@@ -836,6 +1013,14 @@ app.get('/api/questionnaires', authenticateToken, async (req, res) => {
         }
         if (error.code === 'INVALID_CREDENTIALS') {
             return buildCredentialsChangedResponse(res, username, null, null);
+        }
+        if (error.code === 'UMS_OFFLINE') {
+            return res.status(503).json({
+                success: false,
+                umsOffline: true,
+                umsOfflineReason: error.reason || 'unreachable',
+                error: error.message || getUmsOfflineMessage(lang, error.reason)
+            });
         }
         console.error(`Error fetching questionnaires for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve questionnaires.' });
@@ -872,6 +1057,14 @@ app.get('/api/questionnaires/form', authenticateToken, async (req, res) => {
         if (error.code === 'INVALID_CREDENTIALS') {
             return buildCredentialsChangedResponse(res, username, null, null);
         }
+        if (error.code === 'UMS_OFFLINE') {
+            return res.status(503).json({
+                success: false,
+                umsOffline: true,
+                umsOfflineReason: error.reason || 'unreachable',
+                error: error.message || getUmsOfflineMessage(lang, error.reason)
+            });
+        }
         console.error(`Error fetching questionnaire form for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to retrieve questionnaire form.' });
     }
@@ -905,6 +1098,14 @@ app.post('/api/questionnaires/submit', authenticateToken, async (req, res) => {
         }
         if (error.code === 'INVALID_CREDENTIALS') {
             return buildCredentialsChangedResponse(res, username, null, null);
+        }
+        if (error.code === 'UMS_OFFLINE') {
+            return res.status(503).json({
+                success: false,
+                umsOffline: true,
+                umsOfflineReason: error.reason || 'unreachable',
+                error: error.message || getUmsOfflineMessage(lang, error.reason)
+            });
         }
         console.error(`Error submitting questionnaire for ${username}:`, error.message);
         res.status(500).json({ success: false, error: error.message || 'Failed to submit questionnaire.' });

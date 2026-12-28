@@ -63,11 +63,29 @@ const createCredentialsChangedResponse = (error) => {
     );
 };
 
+const createUmsOfflineResponse = (error) => {
+    return createFetchLikeResponse(
+        503,
+        false,
+        null,
+        error?.message || 'نظام UMS الرسمي (ums.asu.edu.eg) متوقف حالياً ولا يستجيب. يرجى المحاولة لاحقاً.',
+        null,
+        {
+            umsOffline: true,
+            umsOfflineReason: error?.reason || 'unreachable'
+        }
+    );
+};
+
 const extractResultMeta = (result) => {
     const meta = {};
     if (result?.cached !== undefined) meta.cached = result.cached;
     if (result?.changed !== undefined) meta.changed = result.changed;
     if (result?.fallback) meta.fallback = true;
+    if (result?.umsOffline) {
+        meta.umsOffline = true;
+        meta.umsOfflineReason = result.umsOfflineReason || 'unreachable';
+    }
     if (result?.passwordResetRequired) {
         meta.passwordResetRequired = true;
         meta.resetInfo = result.resetInfo || {};
@@ -80,22 +98,88 @@ const extractResultMeta = (result) => {
 };
 
 /**
- * Authenticates user credentials.
+ * Fast reachability check for official UMS servers (does not false-flag slow responses or redirects).
  */
-export const loginAPI = async (username, password) => {
+export const checkUmsStatus = async (force = false) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return {
+            success: true,
+            online: false,
+            slow: false,
+            reason: 'device_offline',
+            statusCode: null,
+            latencyMs: 0,
+            checkedAt: new Date().toISOString()
+        };
+    }
+
     if (isCapacitor) {
         try {
-            return await umsService.login(username, password);
+            return await umsService.checkUmsStatus(force);
         } catch (error) {
+            return {
+                success: true,
+                online: false,
+                slow: false,
+                reason: error?.reason || 'unreachable',
+                statusCode: error?.statusCode || null,
+                latencyMs: 0,
+                checkedAt: new Date().toISOString()
+            };
+        }
+    } else {
+        try {
+            const url = `/api/ums-status${force ? '?force=true' : ''}`;
+            const response = await fetch(url);
+            return await response.json();
+        } catch (error) {
+            return {
+                success: false,
+                online: false,
+                slow: false,
+                reason: 'local_server_error',
+                statusCode: null,
+                latencyMs: 0,
+                checkedAt: new Date().toISOString()
+            };
+        }
+    }
+};
+
+/**
+ * Authenticates user credentials.
+ * When allowOffline is true (default), allows signing in while UMS is offline so users can
+ * access independent features (like Schedule) and auto-verify once UMS comes back online.
+ */
+export const loginAPI = async (username, password, options = {}) => {
+    const { allowOffline = true } = options || {};
+    if (isCapacitor) {
+        try {
+            return await umsService.login(username, password, { allowOffline });
+        } catch (error) {
+            if (error?.code === 'UMS_OFFLINE') {
+                return {
+                    success: false,
+                    umsOffline: true,
+                    umsOfflineReason: error.reason || 'unreachable',
+                    error: error.message
+                };
+            }
+            if (error?.code === 'INVALID_CREDENTIALS') {
+                return {
+                    success: false,
+                    error: error.message || 'اسم المستخدم أو كلمة المرور غير صحيحة.'
+                };
+            }
             console.error('API Login Error:', error);
-            return { success: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة، أو نظام UMS غير متاح.' };
+            return { success: false, error: error?.message || 'اسم المستخدم أو كلمة المرور غير صحيحة، أو نظام UMS غير متاح.' };
         }
     } else {
         // Desktop binary (.exe/.elf) fallback
         const response = await fetch('/api/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username, password })
+            body: JSON.stringify({ username, password, allowOffline })
         });
         return response.json();
     }
@@ -109,6 +193,14 @@ export const resetPasswordAPI = async ({ resetSessionId = null, newPassword, con
         try {
             return await umsService.submitPasswordReset({ newPassword, confirmPassword });
         } catch (error) {
+            if (error?.code === 'UMS_OFFLINE') {
+                return {
+                    success: false,
+                    umsOffline: true,
+                    umsOfflineReason: error.reason || 'unreachable',
+                    error: error.message
+                };
+            }
             console.error('API Reset Password Error:', error);
             return { success: false, error: error?.message || 'تعذر تغيير كلمة المرور. يرجى المحاولة مرة أخرى.' };
         }
@@ -151,6 +243,14 @@ export const fetchAcademicYears = async (force = false) => {
                     error: error.message
                 };
             }
+            if (error?.code === 'UMS_OFFLINE') {
+                return {
+                    success: false,
+                    umsOffline: true,
+                    umsOfflineReason: error.reason || 'unreachable',
+                    error: error.message
+                };
+            }
             console.error('API Fetch Academic Years Error:', error);
             return { success: false, error: error.message || 'فشل في جلب الأعوام الأكاديمية.' };
         }
@@ -176,6 +276,9 @@ export const fetchYearWorkGrades = async (yearId, force = false) => {
             }
             if (error?.code === 'INVALID_CREDENTIALS') {
                 return createCredentialsChangedResponse(error);
+            }
+            if (error?.code === 'UMS_OFFLINE') {
+                return createUmsOfflineResponse(error);
             }
             console.error('API Fetch Year Work Grades Error:', error);
             const errMsg = error?.message || (typeof error === 'string' ? error : '') || 'فشل في جلب درجات أعمال السنة.';
@@ -212,6 +315,9 @@ export const fetchGPA = async (force = false) => {
             if (error?.code === 'INVALID_CREDENTIALS') {
                 return createCredentialsChangedResponse(error);
             }
+            if (error?.code === 'UMS_OFFLINE') {
+                return createUmsOfflineResponse(error);
+            }
             console.error('API Fetch GPA Error:', error);
             const errMsg = error?.message || (typeof error === 'string' ? error : '') || 'فشل في جلب السجل الأكاديمي.';
             const isAuthError = errMsg.includes('credentials not found') || errMsg.includes('again');
@@ -243,6 +349,9 @@ export const fetchCurrentCourses = async (force = false) => {
             }
             if (error?.code === 'INVALID_CREDENTIALS') {
                 return createCredentialsChangedResponse(error);
+            }
+            if (error?.code === 'UMS_OFFLINE') {
+                return createUmsOfflineResponse(error);
             }
             console.error('API Fetch Current Courses Error:', error);
             const errMsg = error?.message || (typeof error === 'string' ? error : '') || 'فشل في جلب المقررات الحالية.';
@@ -276,6 +385,9 @@ export const fetchMyAccountInfo = async (force = false) => {
             if (error?.code === 'INVALID_CREDENTIALS') {
                 return createCredentialsChangedResponse(error);
             }
+            if (error?.code === 'UMS_OFFLINE') {
+                return createUmsOfflineResponse(error);
+            }
             console.error('API Fetch My Account Error:', error);
             const errMsg = error?.message || (typeof error === 'string' ? error : '') || 'فشل في جلب بيانات الحساب.';
             const isAuthError = errMsg.includes('credentials not found') || errMsg.includes('again');
@@ -307,6 +419,9 @@ export const fetchQuestionnaires = async () => {
             if (error?.code === 'INVALID_CREDENTIALS') {
                 return createCredentialsChangedResponse(error);
             }
+            if (error?.code === 'UMS_OFFLINE') {
+                return createUmsOfflineResponse(error);
+            }
             console.error('API Fetch Questionnaires Error:', error);
             const errMsg = error?.message || 'فشل في جلب الاستبيانات.';
             const isAuthError = errMsg.includes('credentials not found') || errMsg.includes('again');
@@ -331,6 +446,9 @@ export const fetchQuestionnaireForm = async (urlOrId) => {
             }
             if (error?.code === 'INVALID_CREDENTIALS') {
                 return createCredentialsChangedResponse(error);
+            }
+            if (error?.code === 'UMS_OFFLINE') {
+                return createUmsOfflineResponse(error);
             }
             console.error('API Fetch Questionnaire Form Error:', error);
             const errMsg = error?.message || 'فشل في جلب تفاصيل الاستبيان.';
@@ -357,6 +475,9 @@ export const submitQuestionnaireAPI = async (payload) => {
             }
             if (error?.code === 'INVALID_CREDENTIALS') {
                 return createCredentialsChangedResponse(error);
+            }
+            if (error?.code === 'UMS_OFFLINE') {
+                return createUmsOfflineResponse(error);
             }
             console.error('API Submit Questionnaire Error:', error);
             const errMsg = error?.message || 'فشل في إرسال الاستبيان.';

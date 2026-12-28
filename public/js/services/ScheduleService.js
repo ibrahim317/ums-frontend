@@ -127,6 +127,16 @@ export class ScheduleService {
         }
     }
 
+    migrateStudentIdAccount(oldUsername, newUsername) {
+        if (!oldUsername || !newUsername || oldUsername === newUsername) return;
+        const map = this._readStudentIdMap();
+        if (map[oldUsername] && !map[newUsername]) {
+            map[newUsername] = map[oldUsername];
+            delete map[oldUsername];
+            this.storage.setItem(STUDENT_IDS_STORAGE_KEY, JSON.stringify(map));
+        }
+    }
+
     getCachedSchedule(studentId) {
         if (!studentId) return null;
         const raw = this.storage.getItem(SCHEDULE_CACHE_PREFIX + studentId);

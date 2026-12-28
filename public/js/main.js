@@ -85,8 +85,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const authController = new AuthController(
         savedAccountsController,
         // OnAuthSuccess callback
-        () => {
-            dashboardController.initializeDashboard();
+        (authMeta) => {
+            dashboardController.initializeDashboard(authMeta);
         },
         // OnLogout callback
         () => {

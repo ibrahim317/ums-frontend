@@ -8,6 +8,10 @@ import { loginAPI } from '../api.js';
 export class UpdateCredentialsController {
     constructor() {
         this.modal = document.getElementById('update-credentials-modal');
+        this.titleEl = this.modal?.querySelector('.password-reset-header h3');
+        this.subtitleEl = this.modal?.querySelector('.password-reset-header p');
+        this.defaultTitle = this.titleEl?.textContent || 'تحديث كلمة المرور';
+        this.defaultSubtitleHtml = this.subtitleEl?.innerHTML || '';
         this.form = document.getElementById('update-credentials-form');
         this.usernameInput = document.getElementById('update-creds-username');
         this.passwordInput = document.getElementById('update-creds-password');
@@ -20,6 +24,7 @@ export class UpdateCredentialsController {
 
         this.isOpen = false;
         this.isSubmitting = false;
+        this.previousUsername = '';
         this.onSuccess = null;
         this.onPasswordResetRequired = null;
         this.onDismiss = null;
@@ -54,17 +59,33 @@ export class UpdateCredentialsController {
         }
     }
 
-    open({ username = '', onSuccess = null, onPasswordResetRequired = null, onDismiss = null } = {}) {
+    open({
+        username = '',
+        allowUsernameEdit = false,
+        title = null,
+        subtitle = null,
+        onSuccess = null,
+        onPasswordResetRequired = null,
+        onDismiss = null
+    } = {}) {
         if (!this.modal) return;
+        this.previousUsername = username || '';
         this.onSuccess = onSuccess;
         this.onPasswordResetRequired = onPasswordResetRequired;
         this.onDismiss = onDismiss;
         this.isOpen = true;
         this.isSubmitting = false;
 
+        if (this.titleEl) {
+            this.titleEl.textContent = title || this.defaultTitle;
+        }
+        if (this.subtitleEl) {
+            this.subtitleEl.innerHTML = subtitle || this.defaultSubtitleHtml;
+        }
+
         if (this.usernameInput) {
             this.usernameInput.value = username || '';
-            this.usernameInput.readOnly = Boolean(username);
+            this.usernameInput.readOnly = Boolean(username) && !allowUsernameEdit;
         }
         if (this.passwordInput) {
             this.passwordInput.value = '';
@@ -81,7 +102,7 @@ export class UpdateCredentialsController {
         this.modal.classList.remove('hidden');
 
         setTimeout(() => {
-            if (username && this.passwordInput) {
+            if (username && !allowUsernameEdit && this.passwordInput) {
                 this.passwordInput.focus();
             } else if (this.usernameInput) {
                 this.usernameInput.focus();
@@ -145,14 +166,16 @@ export class UpdateCredentialsController {
 
         this.setLoading(true);
         try {
-            const data = await loginAPI(username, password);
+            // Strictly verify online with UMS (never accept offline login when updating credentials)
+            const data = await loginAPI(username, password, { allowOffline: false });
             if (data && data.success) {
-                this.showSuccess('تم التحقق من كلمة المرور الجديدة وتحديث بيانات الحساب بنجاح!');
+                this.showSuccess('تم التحقق من بيانات الدخول وتحديث الحساب بنجاح!');
                 const onSuccessCb = this.onSuccess;
+                const previousUsername = this.previousUsername;
                 setTimeout(() => {
                     this.close(false);
                     if (typeof onSuccessCb === 'function') {
-                        onSuccessCb({ token: data.token, username, password });
+                        onSuccessCb({ token: data.token, username: data.username || username, previousUsername, password });
                     }
                 }, 700);
             } else if (data && data.passwordResetRequired) {
@@ -161,6 +184,9 @@ export class UpdateCredentialsController {
                 if (typeof onResetCb === 'function') {
                     onResetCb({ ...data, username, currentPassword: password });
                 }
+            } else if (data && data.umsOffline) {
+                this.showError(data.error || 'نظام UMS الرسمي متوقف حالياً ولا يستجيب. يرجى المحاولة لاحقاً.');
+                this.setLoading(false);
             } else {
                 this.showError(data?.error || 'كلمة المرور غير صحيحة أو نظام UMS غير متاح حالياً.');
                 this.setLoading(false);

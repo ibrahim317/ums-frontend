@@ -35,6 +35,10 @@
                 </div>
             </div>
             <div class="nav-right">
+                <button id="nav-ums-offline-pill" class="nav-ums-offline-pill hidden" type="button" title="نظام UMS الرسمي متوقف حالياً — اضغط لإعادة الفحص">
+                    <span class="ums-offline-dot"></span>
+                    <span id="nav-ums-offline-pill-text">UMS متوقف</span>
+                </button>
                 <button id="search-nav-btn" class="nav-revalidate-btn" title="بحث">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                         stroke-linecap="round" stroke-linejoin="round">
@@ -62,6 +66,14 @@
                 <div class="login-header">
                     <h2>تسجيل الدخول</h2>
                     <p>أدخل بيانات نظام UMS الخاص بك</p>
+                </div>
+
+                <div id="login-ums-offline-notice" class="login-ums-offline-notice hidden" role="status" aria-live="polite">
+                    <div class="login-ums-offline-notice-header">
+                        <span class="ums-offline-dot"></span>
+                        <strong id="login-ums-offline-notice-title">نظام UMS الرسمي متوقف حالياً</strong>
+                    </div>
+                    <p id="login-ums-offline-notice-desc">يمكنك تسجيل الدخول الآن لاستخدام الجدول والمواعيد وباقي المميزات. سيتم حفظ بياناتك وتسجيل دخولك في UMS تلقائياً فور عودته للعمل.</p>
                 </div>
 
                 <form id="login-form">
@@ -179,6 +191,40 @@
                     <div id="insights-subtabs" class="grades-subtabs hidden">
                         <button type="button" class="grades-subtab-btn active" data-subtab="analytics-tab" data-title="تحليلات أكاديمية">تحليلات أكاديمية</button>
                         <button type="button" class="grades-subtab-btn" data-subtab="predictor-tab" data-title="توقعات الدرجات">توقعات الدرجات</button>
+                    </div>
+
+                    <!-- Explicit UMS Offline Status Banner -->
+                    <div id="ums-offline-banner" class="ums-offline-banner hidden" role="status" aria-live="polite">
+                        <div class="ums-offline-banner-main">
+                            <div class="ums-offline-banner-icon" aria-hidden="true">
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <line x1="1" y1="1" x2="23" y2="23"></line>
+                                    <path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"></path>
+                                    <path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"></path>
+                                    <path d="M10.71 5.05A16 16 0 0 1 22.58 9"></path>
+                                    <path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"></path>
+                                    <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+                                    <line x1="12" y1="20" x2="12.01" y2="20"></line>
+                                </svg>
+                            </div>
+                            <div class="ums-offline-banner-text">
+                                <div class="ums-offline-banner-title-row">
+                                    <strong id="ums-offline-banner-title">نظام UMS الرسمي متوقف حالياً (Offline)</strong>
+                                    <span id="ums-offline-banner-time" class="ums-offline-banner-time"></span>
+                                </div>
+                                <p id="ums-offline-banner-desc">تعذر الاتصال بخوادم جامعة عين شمس (ums.asu.edu.eg). يتم عرض آخر بيانات محفوظة على جهازك تلقائياً دون انتظار الموقع.</p>
+                            </div>
+                        </div>
+                        <div class="ums-offline-banner-actions">
+                            <button type="button" id="ums-offline-recheck-btn" class="ums-offline-recheck-btn">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <polyline points="23 4 23 10 17 10"></polyline>
+                                    <polyline points="1 20 1 14 7 14"></polyline>
+                                    <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                                </svg>
+                                <span id="ums-offline-recheck-label">إعادة الفحص</span>
+                            </button>
+                        </div>
                     </div>
 
                     <div id="loader" class="loader-container">
@@ -383,14 +429,31 @@
                         </div>
 
                         <div class="release-notes-timeline">
+                            <!-- v2.1.0 -->
+                            <div class="term-section release-note-card">
+                                <div class="term-header release-note-header">
+                                    <div class="release-note-title-wrap">
+                                        <span class="term-badge release-version-badge current-version">v2.1.0</span>
+                                        <h2>اكتشاف فوري لتوقف UMS + تسجيل الدخول في الوضع غير المتصل</h2>
+                                    </div>
+                                    <span class="release-status-tag">الإصدار الحالي</span>
+                                </div>
+                                <div class="term-content release-note-content">
+                                    <ul class="release-note-list">
+                                        <li><strong>اكتشاف أسرع وأدق لتوقف نظام UMS:</strong> التحقق السريع من حالة خوادم UMS قبل تحميل البيانات مع فصل مهلة الاتصال عن مهلة القراءة حتى لا يتم تجميد التحميل عند 25% ولا يحدث إنذار خاطئ عند بطء الموقع أو التحويلات (Redirects).</li>
+                                        <li><strong>واجهة واضحة لحالة التوقف:</strong> عرض تنبيه واضح ومستمر عند توقف نظام UMS مع زر "إعادة الفحص" وعرض البيانات المحفوظة فوراً دون انتظار.</li>
+                                        <li><strong>تسجيل الدخول أثناء توقف UMS:</strong> إمكانية تسجيل الدخول حتى في أول مرة أثناء توقف الموقع لاستخدام المميزات المستقلة مثل الجدول والمواعيد، مع حفظ بياناتك وتسجيل الدخول ومزامنة درجاتك تلقائياً فور عودة نظام UMS للعمل.</li>
+                                    </ul>
+                                </div>
+                            </div>
+
                             <!-- v2.0.0 -->
                             <div class="term-section release-note-card">
                                 <div class="term-header release-note-header">
                                     <div class="release-note-title-wrap">
-                                        <span class="term-badge release-version-badge current-version">v2.0.0</span>
+                                        <span class="term-badge release-version-badge">v2.0.0</span>
                                         <h2>تصميم جديد للتنقل على الموبايل + ميزة الجدول والمواعيد</h2>
                                     </div>
-                                    <span class="release-status-tag">الإصدار الحالي</span>
                                 </div>
                                 <div class="term-content release-note-content">
                                     <ul class="release-note-list">

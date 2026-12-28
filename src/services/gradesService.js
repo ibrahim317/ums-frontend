@@ -1,6 +1,6 @@
-const axios = require('axios');
 const cheerio = require('cheerio');
 const {
+    umsAxios,
     isPasswordResetHtml,
     parsePasswordResetPage,
     mergeCookies,
@@ -83,7 +83,7 @@ const parseQuestionnairesHtml = (html) => {
 
 const fetchQuestionnaires = async (cookies) => {
     const url = 'https://ums.asu.edu.eg/Questionnaires';
-    const response = await axios.get(url, {
+    const response = await umsAxios.get(url, {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -324,7 +324,7 @@ const fetchCourseTAs = async (cookies, taAssignIds, refererUrl) => {
     if (!Array.isArray(taAssignIds) || taAssignIds.length === 0) return [];
     const assignJson = JSON.stringify(taAssignIds);
     const url = `https://ums.asu.edu.eg/Questionnaires/GetInstructorCourseTAs?AssignIds=${encodeURIComponent(assignJson)}`;
-    const response = await axios.get(url, {
+    const response = await umsAxios.get(url, {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
             'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -363,7 +363,7 @@ const fetchQuestionnaireForm = async (cookies, urlOrId) => {
     const fallbackId = idMatch ? idMatch[1] : null;
 
     const fullUrl = `https://ums.asu.edu.eg${pathUrl}`;
-    const response = await axios.get(fullUrl, {
+    const response = await umsAxios.get(fullUrl, {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -417,7 +417,7 @@ const submitQuestionnaire = async (cookies, payload) => {
         ? `https://ums.asu.edu.eg/Questionnaires/solveQuestionnaire/${questionnaireId}?courseId=${courseId}`
         : `https://ums.asu.edu.eg/Questionnaires/solveQuestionnaire/${questionnaireId}`;
 
-    const response = await axios.post('https://ums.asu.edu.eg/Questionnaires/SaveAnswer', params.toString(), {
+    const response = await umsAxios.post('https://ums.asu.edu.eg/Questionnaires/SaveAnswer', params.toString(), {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
             'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -434,7 +434,7 @@ const submitQuestionnaire = async (cookies, payload) => {
 
 const fetchAcademicYears = async (cookies) => {
     const url = 'https://ums.asu.edu.eg/StudentGrades/GetAllStudentAcademicYears';
-    const response = await axios.get(url, {
+    const response = await umsAxios.get(url, {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
             'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -454,7 +454,7 @@ const fetchYearWorkGrades = async (cookies, yearId) => {
 
     if (yearId) {
         // Fetch specific year via POST
-        response = await axios.post(url, `AcademicYearId=${yearId}`, {
+        response = await umsAxios.post(url, `AcademicYearId=${yearId}`, {
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -466,7 +466,7 @@ const fetchYearWorkGrades = async (cookies, yearId) => {
     } else {
         // Default fetch via GET
         url = 'https://ums.asu.edu.eg/YearWorkGradesForStudent';
-        response = await axios.get(url, {
+        response = await umsAxios.get(url, {
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -529,7 +529,7 @@ const fetchYearWorkGrades = async (cookies, yearId) => {
 
 const fetchGPA = async (cookies) => {
     const url = 'https://ums.asu.edu.eg/StudentGrades';
-    const response = await axios.get(url, {
+    const response = await umsAxios.get(url, {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -676,7 +676,7 @@ const fetchGPA = async (cookies) => {
 
 const fetchCurrentCourses = async (cookies) => {
     const url = 'https://ums.asu.edu.eg/UserInformation/CurrentCourse';
-    const response = await axios.get(url, {
+    const response = await umsAxios.get(url, {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -703,7 +703,7 @@ const fetchCurrentCourses = async (cookies) => {
 
 const fetchMyAccountInfo = async (cookies) => {
     const url = 'https://ums.asu.edu.eg/UserInformation/MyAccount';
-    const response = await axios.get(url, {
+    const response = await umsAxios.get(url, {
         headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',

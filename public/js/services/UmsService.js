@@ -4,6 +4,14 @@ const UMS_BASE_URL = 'https://ums.asu.edu.eg';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0';
 export const UMS_PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$#!%*?&])[A-Za-z\d@$#!%*?&]{8,}$/;
 
+const UMS_CONNECT_TIMEOUT_MS = 5000;
+const UMS_READ_TIMEOUT_MS = 25000;
+const UMS_PROBE_CONNECT_TIMEOUT_MS = 4500;
+const UMS_PROBE_READ_TIMEOUT_MS = 6500;
+const OFFLINE_CIRCUIT_TTL_MS = 15000;
+const ONLINE_STATUS_TTL_MS = 12000;
+const OFFLINE_HTTP_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526]);
+
 export class PasswordResetRequiredError extends Error {
     constructor(resetInfo = {}, cookies = '') {
         super('يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.');
@@ -20,6 +28,21 @@ export class InvalidCredentialsError extends Error {
         this.name = 'InvalidCredentialsError';
         this.code = 'INVALID_CREDENTIALS';
         this.username = username;
+    }
+}
+
+export class UmsOfflineError extends Error {
+    constructor(
+        message = 'نظام UMS الرسمي (ums.asu.edu.eg) متوقف حالياً ولا يستجيب. يرجى المحاولة لاحقاً عند عودة الموقع للعمل.',
+        reason = 'unreachable',
+        statusCode = null
+    ) {
+        super(message);
+        this.name = 'UmsOfflineError';
+        this.code = 'UMS_OFFLINE';
+        this.reason = reason;
+        this.statusCode = statusCode;
+        this.isUmsOffline = true;
     }
 }
 
@@ -42,6 +65,306 @@ export class UmsService {
         this.activeCookies = null;
         this.activeCookiesTime = null;
         this.pendingPasswordReset = null;
+        this._healthState = {
+            online: null,
+            slow: false,
+            reason: null,
+            statusCode: null,
+            latencyMs: 0,
+            checkedAt: 0
+        };
+        this._inFlightHealthProbe = null;
+    }
+
+    _markUmsOnline(latencyMs = 0, slow = false, statusCode = null) {
+        this._healthState = {
+            online: true,
+            slow: Boolean(slow),
+            reason: slow ? 'slow_response' : null,
+            statusCode,
+            latencyMs,
+            checkedAt: Date.now()
+        };
+    }
+
+    _markUmsOffline(reason = 'unreachable', statusCode = null, latencyMs = 0) {
+        this._healthState = {
+            online: false,
+            slow: false,
+            reason,
+            statusCode,
+            latencyMs,
+            checkedAt: Date.now()
+        };
+    }
+
+    isUmsKnownOffline() {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            return true;
+        }
+        if (this._healthState.online !== false) return false;
+        return (Date.now() - this._healthState.checkedAt) < OFFLINE_CIRCUIT_TTL_MS;
+    }
+
+    getUmsHealthSnapshot() {
+        return {
+            online: this._healthState.online,
+            slow: this._healthState.slow,
+            reason: this._healthState.reason,
+            statusCode: this._healthState.statusCode,
+            latencyMs: this._healthState.latencyMs,
+            checkedAt: this._healthState.checkedAt ? new Date(this._healthState.checkedAt).toISOString() : null
+        };
+    }
+
+    _isMaintenanceHtml(html) {
+        if (!html || typeof html !== 'string') return false;
+        const lower = html.toLowerCase();
+        return (
+            lower.includes('service unavailable') ||
+            lower.includes('http error 503') ||
+            lower.includes('app_offline') ||
+            lower.includes('under maintenance') ||
+            lower.includes('temporarily unavailable') ||
+            html.includes('تحت الصيانة') ||
+            html.includes('جاري الصيانة') ||
+            html.includes('الموقع غير متاح')
+        );
+    }
+
+    _getOfflineMessage(reason = 'unreachable') {
+        const isAr = this.getCulture() === 'ar';
+        if (reason === 'device_offline') {
+            return isAr
+                ? 'لا يوجد اتصال بالإنترنت حالياً. تحقق من الشبكة وحاول مرة أخرى.'
+                : 'No internet connection. Please check your network and try again.';
+        }
+        if (reason === 'dns_error') {
+            return isAr
+                ? 'تعذر الوصول إلى موقع نظام UMS الرسمي (ums.asu.edu.eg). تحقق من اتصال الإنترنت أو حاول لاحقاً.'
+                : 'Unable to reach official UMS (ums.asu.edu.eg). Please check your internet connection or try again later.';
+        }
+        return isAr
+            ? 'نظام UMS الرسمي (ums.asu.edu.eg) متوقف حالياً ولا يستجيب. يرجى المحاولة لاحقاً عند عودة الموقع للعمل.'
+            : 'The official UMS (ums.asu.edu.eg) is currently offline and not responding. Please try again later.';
+    }
+
+    _classifyNativeError(error, elapsedMs, connectTimeoutMs) {
+        const raw = `${error?.code || ''} ${error?.message || ''} ${typeof error === 'string' ? error : ''}`;
+        const lower = raw.toLowerCase();
+
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            return { type: 'offline', reason: 'device_offline' };
+        }
+
+        // Explicitly detect read timeout AFTER TCP+TLS connect succeeded -> slow, NOT offline!
+        if (lower.includes('read timed out') || lower.includes('read timeout')) {
+            return { type: 'slow', reason: 'slow_response' };
+        }
+
+        if (lower.includes('unknownhost') || lower.includes('unable to resolve host') || lower.includes('enotfound') || lower.includes('eai_again')) {
+            return { type: 'offline', reason: 'dns_error' };
+        }
+
+        if (lower.includes('econnrefused') || lower.includes('connection refused')) {
+            return { type: 'offline', reason: 'connection_refused' };
+        }
+
+        if (lower.includes('ehostunreach') || lower.includes('enetunreach') || lower.includes('noroutetohost') || lower.includes('no route to host') || lower.includes('network is unreachable') || lower.includes('host is unreachable')) {
+            return { type: 'offline', reason: 'host_unreachable' };
+        }
+
+        if (lower.includes('connect timed out') || lower.includes('connecttimeout') || lower.includes('failed to connect')) {
+            return { type: 'offline', reason: 'connect_timeout' };
+        }
+
+        // Generic timeout / abort: distinguish connect timeout vs slow read timeout via elapsed duration
+        if (lower.includes('timed out') || lower.includes('timeout') || error?.name === 'AbortError') {
+            if (elapsedMs >= connectTimeoutMs + 1500) {
+                return { type: 'slow', reason: 'slow_response' };
+            }
+            return { type: 'offline', reason: 'connect_timeout' };
+        }
+
+        if (lower.includes('econnreset') || lower.includes('connection reset') || lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('socket') || lower.includes('sslhandshake')) {
+            return { type: 'offline', reason: 'connection_reset' };
+        }
+
+        return { type: 'other', reason: null };
+    }
+
+    /**
+     * Wraps UMS HTTP calls with separate connectTimeout (5s) and readTimeout (25s),
+     * fast offline classification, and automatic circuit breaker updates.
+     */
+    async _requestUms(options) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            this._markUmsOffline('device_offline', null, 0);
+            throw new UmsOfflineError(this._getOfflineMessage('device_offline'), 'device_offline', null);
+        }
+
+        const connectTimeout = options.connectTimeout ?? UMS_CONNECT_TIMEOUT_MS;
+        const readTimeout = options.readTimeout ?? UMS_READ_TIMEOUT_MS;
+        const startedAt = Date.now();
+
+        try {
+            const response = await this.http.request({
+                ...options,
+                connectTimeout,
+                readTimeout
+            });
+            const elapsedMs = Date.now() - startedAt;
+
+            if (OFFLINE_HTTP_STATUSES.has(response.status)) {
+                const reason = `http_${response.status}`;
+                this._markUmsOffline(reason, response.status, elapsedMs);
+                throw new UmsOfflineError(
+                    `نظام UMS الرسمي متوقف حالياً (خطأ خادم ${response.status}). يرجى المحاولة لاحقاً.`,
+                    reason,
+                    response.status
+                );
+            }
+
+            this._markUmsOnline(elapsedMs, elapsedMs > 5000, response.status);
+            return response;
+        } catch (error) {
+            if (error?.code === 'UMS_OFFLINE') throw error;
+            const elapsedMs = Date.now() - startedAt;
+            const classified = this._classifyNativeError(error, elapsedMs, connectTimeout);
+
+            if (classified.type === 'offline') {
+                this._markUmsOffline(classified.reason, null, elapsedMs);
+                throw new UmsOfflineError(this._getOfflineMessage(classified.reason), classified.reason, null);
+            }
+            if (classified.type === 'slow') {
+                const slowErr = new Error('استغرق نظام UMS وقتاً طويلاً للرد. يرجى المحاولة مرة أخرى.');
+                slowErr.code = 'UMS_SLOW_TIMEOUT';
+                throw slowErr;
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * Fast two-tier UMS reachability check for Capacitor/browser mode:
+     *  - connectTimeout: 4.5s (catches refused/unreachable in ~20-100ms, blackhole in 4.5s)
+     *  - readTimeout: 6.5s (if connect succeeds and only read times out -> online: true, slow: true; zero false flags!)
+     *  - 2xx / 3xx redirects / 4xx / 500 on HEAD -> online: true (zero false flags on redirects!)
+     *  - 502 / 503 / 504 / 520-526 -> online: false
+     */
+    async checkUmsStatus(force = false) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            this._markUmsOffline('device_offline', null, 0);
+            return {
+                success: true,
+                online: false,
+                slow: false,
+                reason: 'device_offline',
+                statusCode: null,
+                latencyMs: 0,
+                checkedAt: new Date().toISOString(),
+                fromCache: false
+            };
+        }
+
+        if (!force && this._healthState.online !== null) {
+            const age = Date.now() - this._healthState.checkedAt;
+            const ttl = this._healthState.online ? ONLINE_STATUS_TTL_MS : OFFLINE_CIRCUIT_TTL_MS;
+            if (age < ttl) {
+                return { success: true, ...this.getUmsHealthSnapshot(), fromCache: true };
+            }
+        }
+
+        if (!force && this._inFlightHealthProbe) {
+            return this._inFlightHealthProbe;
+        }
+
+        const runProbe = async () => {
+            const startedAt = Date.now();
+            try {
+                const res = await this.http.request({
+                    url: `${UMS_BASE_URL}/App/Login_Form`,
+                    method: 'HEAD',
+                    headers: {
+                        'User-Agent': USER_AGENT,
+                        'Accept': '*/*'
+                    },
+                    disableRedirects: true,
+                    connectTimeout: UMS_PROBE_CONNECT_TIMEOUT_MS,
+                    readTimeout: UMS_PROBE_READ_TIMEOUT_MS
+                });
+                const latencyMs = Date.now() - startedAt;
+
+                if (OFFLINE_HTTP_STATUSES.has(res.status)) {
+                    const reason = `http_${res.status}`;
+                    this._markUmsOffline(reason, res.status, latencyMs);
+                    return {
+                        success: true,
+                        online: false,
+                        slow: false,
+                        reason,
+                        statusCode: res.status,
+                        latencyMs,
+                        checkedAt: new Date().toISOString(),
+                        fromCache: false
+                    };
+                }
+
+                // 2xx, 3xx redirects, 4xx, or 500 on HEAD all confirm UMS is reachable and online
+                const slow = latencyMs > 3000;
+                this._markUmsOnline(latencyMs, slow, res.status);
+                return {
+                    success: true,
+                    online: true,
+                    slow,
+                    reason: null,
+                    statusCode: res.status,
+                    latencyMs,
+                    checkedAt: new Date().toISOString(),
+                    fromCache: false
+                };
+            } catch (err) {
+                const latencyMs = Date.now() - startedAt;
+                const classified = this._classifyNativeError(err, latencyMs, UMS_PROBE_CONNECT_TIMEOUT_MS);
+
+                if (classified.type === 'slow') {
+                    // Connect succeeded, only read timed out -> server is alive & slow, NEVER false-flag offline!
+                    this._markUmsOnline(latencyMs, true, null);
+                    return {
+                        success: true,
+                        online: true,
+                        slow: true,
+                        reason: 'slow_response',
+                        statusCode: null,
+                        latencyMs,
+                        checkedAt: new Date().toISOString(),
+                        fromCache: false
+                    };
+                }
+
+                const reason = classified.reason || 'unreachable';
+                this._markUmsOffline(reason, null, latencyMs);
+                return {
+                    success: true,
+                    online: false,
+                    slow: false,
+                    reason,
+                    statusCode: null,
+                    latencyMs,
+                    checkedAt: new Date().toISOString(),
+                    fromCache: false
+                };
+            }
+        };
+
+        const promise = runProbe();
+        this._inFlightHealthProbe = promise;
+        promise.finally(() => {
+            if (this._inFlightHealthProbe === promise) {
+                this._inFlightHealthProbe = null;
+            }
+        });
+        return promise;
     }
 
     /** Appends Culture cookie to an existing cookie string */
@@ -116,7 +439,7 @@ export class UmsService {
 
     async _fetchPasswordResetPage(cookies, targetUrl = `${UMS_BASE_URL}/App/SetPassword`) {
         const resolvedUrl = this._resolveUmsUrl(targetUrl || '/App/SetPassword');
-        const response = await this.http.request({
+        const response = await this._requestUms({
             url: resolvedUrl,
             method: 'GET',
             headers: {
@@ -156,17 +479,48 @@ export class UmsService {
         return suffixedKey;
     }
 
+    _completeOfflineLogin(username, password, reason = 'unreachable') {
+        const trimmedUsername = typeof username === 'string' ? username.trim() : '';
+        this.pendingPasswordReset = null;
+        this.activeCookies = null;
+        this.activeCookiesTime = null;
+        this.storage.setJson('ums_credentials', { username: trimmedUsername, password });
+        this.storage.setItem('ums_token', 'local_session');
+        return {
+            success: true,
+            token: 'local_session',
+            username: trimmedUsername,
+            offlineLogin: true,
+            pendingVerification: true,
+            umsOffline: true,
+            umsOfflineReason: reason || 'unreachable'
+        };
+    }
+
     /**
      * Authenticates with UMS, obtaining and caching cookies.
+     * When allowOffline is true and UMS is offline, stores credentials locally so the user
+     * can access offline/independent features (e.g. Schedule) and auto-sync once UMS returns.
      * @param {string} username 
      * @param {string} password 
+     * @param {Object} options
      * @returns {Promise<Object>} Success flag and token
      */
-    async login(username, password) {
+    async login(username, password, options = {}) {
+        const { allowOffline = true } = options || {};
+        const trimmedUsername = typeof username === 'string' ? username.trim() : '';
         const loginUrl = 'https://ums.asu.edu.eg/App/Login_Form';
-        
+
+        if (allowOffline !== false && this.isUmsKnownOffline()) {
+            const reason = (typeof navigator !== 'undefined' && navigator.onLine === false)
+                ? 'device_offline'
+                : (this._healthState.reason || 'unreachable');
+            return this._completeOfflineLogin(trimmedUsername, password, reason);
+        }
+
+        try {
         // 1. Initial GET to fetch CSRF Verification Token
-        const getResponse = await this.http.request({
+        const getResponse = await this._requestUms({
             url: loginUrl,
             method: 'GET',
             headers: {
@@ -180,6 +534,10 @@ export class UmsService {
         
         const requestVerificationToken = this.parser.parseRequestVerificationToken(getResponseText);
         if (!requestVerificationToken) {
+            if (this._isMaintenanceHtml(getResponseText)) {
+                this._markUmsOffline('maintenance', getResponse.status, 0);
+                throw new UmsOfflineError('نظام UMS الرسمي قيد الصيانة أو متوقف حالياً. يرجى المحاولة لاحقاً.', 'maintenance', getResponse.status);
+            }
             throw new Error('Failed to extract verification token from UMS login page.');
         }
 
@@ -188,11 +546,11 @@ export class UmsService {
         params.append('__RequestVerificationToken', requestVerificationToken);
         params.append('DomainName', '@cis.asu.edu.eg');
         params.append('DomainName', '');
-        params.append('LoginName', username);
+        params.append('LoginName', trimmedUsername);
         params.append('password', password);
         params.append('RememberMe', 'false');
 
-        const postResponse = await this.http.request({
+        const postResponse = await this._requestUms({
             url: loginUrl,
             method: 'POST',
             headers: {
@@ -207,8 +565,22 @@ export class UmsService {
             disableRedirects: true
         });
 
+        if (postResponse.status >= 500) {
+            if (OFFLINE_HTTP_STATUSES.has(postResponse.status)) {
+                this._markUmsOffline(`http_${postResponse.status}`, postResponse.status, 0);
+                throw new UmsOfflineError(`نظام UMS الرسمي متوقف حالياً (خطأ خادم ${postResponse.status}).`, `http_${postResponse.status}`, postResponse.status);
+            }
+            throw new Error(`UMS server error (${postResponse.status})`);
+        }
+
         if (postResponse.status !== 302 && postResponse.status !== 301 && postResponse.status !== 303) {
-            throw new Error('Invalid credentials or UMS system is down.');
+            const html = await postResponse.text().catch(() => '');
+            if (this._isMaintenanceHtml(html)) {
+                this._markUmsOffline('maintenance', postResponse.status, 0);
+                throw new UmsOfflineError('نظام UMS الرسمي قيد الصيانة أو متوقف حالياً. يرجى المحاولة لاحقاً.', 'maintenance', postResponse.status);
+            }
+            const msgs = this.parser.extractTempDataMessages(html);
+            throw new InvalidCredentialsError(msgs.error || 'اسم المستخدم أو كلمة المرور غير صحيحة.', trimmedUsername);
         }
 
         const postCookies = HttpClient.extractCookies(HttpClient.getHeaderValue(postResponse.headers, 'set-cookie'));
@@ -218,7 +590,7 @@ export class UmsService {
         // Detect forced password reset directly from redirect Location
         if (this._isPasswordResetUrl(redirectLocation)) {
             const { cookies: resetCookies, resetInfo } = await this._fetchPasswordResetPage(combinedCookies, redirectLocation);
-            const publicInfo = this._storePendingReset(username, password, resetCookies, resetInfo);
+            const publicInfo = this._storePendingReset(trimmedUsername, password, resetCookies, resetInfo);
             return {
                 success: false,
                 passwordResetRequired: true,
@@ -230,7 +602,7 @@ export class UmsService {
         // Probe redirect target once (without following further redirects) in case MyAccount redirects to /App/SetPassword
         if (redirectLocation) {
             try {
-                const probeRes = await this.http.request({
+                const probeRes = await this._requestUms({
                     url: this._resolveUmsUrl(redirectLocation),
                     method: 'GET',
                     headers: {
@@ -247,7 +619,7 @@ export class UmsService {
 
                 if ((probeRes.status === 301 || probeRes.status === 302 || probeRes.status === 303) && this._isPasswordResetUrl(probeLocation)) {
                     const { cookies: resetCookies, resetInfo } = await this._fetchPasswordResetPage(combinedCookies, probeLocation);
-                    const publicInfo = this._storePendingReset(username, password, resetCookies, resetInfo);
+                    const publicInfo = this._storePendingReset(trimmedUsername, password, resetCookies, resetInfo);
                     return {
                         success: false,
                         passwordResetRequired: true,
@@ -260,7 +632,7 @@ export class UmsService {
                     const probeHtml = await probeRes.text();
                     if (this.parser.isPasswordResetHtml(probeHtml)) {
                         const resetInfo = this.parser.parsePasswordResetPage(probeHtml);
-                        const publicInfo = this._storePendingReset(username, password, combinedCookies, resetInfo);
+                        const publicInfo = this._storePendingReset(trimmedUsername, password, combinedCookies, resetInfo);
                         return {
                             success: false,
                             passwordResetRequired: true,
@@ -276,14 +648,20 @@ export class UmsService {
 
         // Store credentials & token locally
         this.pendingPasswordReset = null;
-        this.storage.setJson('ums_credentials', { username, password });
+        this.storage.setJson('ums_credentials', { username: trimmedUsername, password });
         this.storage.setItem('ums_token', 'local_session');
         
         // Cache session cookies in memory
         this.activeCookies = combinedCookies;
         this.activeCookiesTime = Date.now();
 
-        return { success: true, token: 'local_session' };
+        return { success: true, token: 'local_session', username: trimmedUsername };
+        } catch (error) {
+            if (error?.code === 'UMS_OFFLINE' && allowOffline !== false) {
+                return this._completeOfflineLogin(trimmedUsername, password, error.reason);
+            }
+            throw error;
+        }
     }
 
     /**
@@ -325,7 +703,7 @@ export class UmsService {
     async _loginForCookies(username, password) {
         const loginUrl = 'https://ums.asu.edu.eg/App/Login_Form';
         
-        const getResponse = await this.http.request({
+        const getResponse = await this._requestUms({
             url: loginUrl,
             method: 'GET',
             headers: {
@@ -338,7 +716,13 @@ export class UmsService {
         const initialCookies = HttpClient.extractCookies(HttpClient.getHeaderValue(getResponse.headers, 'set-cookie'));
         const token = this.parser.parseRequestVerificationToken(getResponseText);
 
-        if (!token) throw new Error('Verification token missing during silent login.');
+        if (!token) {
+            if (this._isMaintenanceHtml(getResponseText)) {
+                this._markUmsOffline('maintenance', getResponse.status, 0);
+                throw new UmsOfflineError('نظام UMS الرسمي قيد الصيانة أو متوقف حالياً. يرجى المحاولة لاحقاً.', 'maintenance', getResponse.status);
+            }
+            throw new Error('Verification token missing during silent login.');
+        }
 
         const params = new URLSearchParams();
         params.append('__RequestVerificationToken', token);
@@ -348,7 +732,7 @@ export class UmsService {
         params.append('password', password);
         params.append('RememberMe', 'false');
 
-        const postResponse = await this.http.request({
+        const postResponse = await this._requestUms({
             url: loginUrl,
             method: 'POST',
             headers: {
@@ -388,7 +772,7 @@ export class UmsService {
 
         if (redirectLocation) {
             try {
-                const probeRes = await this.http.request({
+                const probeRes = await this._requestUms({
                     url: this._resolveUmsUrl(redirectLocation),
                     method: 'GET',
                     headers: {
@@ -485,7 +869,7 @@ export class UmsService {
             params.append('NewPassword', newPassword);
             params.append('ConfirmPassword', confirmPassword);
 
-            return this.http.request({
+            return this._requestUms({
                 url: `${UMS_BASE_URL}/App/SetPassword`,
                 method: 'POST',
                 headers: {
@@ -539,7 +923,7 @@ export class UmsService {
             let serverError = '';
             if (redirectLocation) {
                 try {
-                    const followRes = await this.http.request({
+                    const followRes = await this._requestUms({
                         url: this._resolveUmsUrl(redirectLocation),
                         method: 'GET',
                         headers: {
@@ -571,7 +955,7 @@ export class UmsService {
         if (postResponse.status === 301 || postResponse.status === 302 || postResponse.status === 303) {
             const location = this._getHeaderString(postResponse.headers, 'location');
             if (this._isPasswordResetUrl(location)) {
-                const followRes = await this.http.request({
+                const followRes = await this._requestUms({
                     url: this._resolveUmsUrl(location),
                     method: 'GET',
                     headers: {
@@ -753,6 +1137,21 @@ export class UmsService {
             throw error;
         }
 
+        if (error?.code === 'UMS_OFFLINE') {
+            if (hasCached) {
+                return {
+                    success: true,
+                    data: cached.data,
+                    cached: true,
+                    fallback: true,
+                    umsOffline: true,
+                    umsOfflineReason: error.reason || 'unreachable',
+                    updatedAt: cached.updatedAt
+                };
+            }
+            throw error;
+        }
+
         if (hasCached) {
             return {
                 success: true,
@@ -764,6 +1163,15 @@ export class UmsService {
         }
 
         return null;
+    }
+
+    _shortCircuitIfOffline(cacheKey, isMeaningfulFn) {
+        if (!this.isUmsKnownOffline()) return null;
+        const reason = (typeof navigator !== 'undefined' && navigator.onLine === false)
+            ? 'device_offline'
+            : (this._healthState.reason || 'unreachable');
+        const offlineErr = new UmsOfflineError(this._getOfflineMessage(reason), reason, this._healthState.statusCode);
+        return this._handleFetchErrorWithCache(offlineErr, cacheKey, isMeaningfulFn);
     }
 
     /**
@@ -779,9 +1187,14 @@ export class UmsService {
             }
         }
 
+        if (!force) {
+            const offlineRes = this._shortCircuitIfOffline(cacheKey, (d) => this._isMeaningfulAcademicYears(d));
+            if (offlineRes) return offlineRes;
+        }
+
         try {
             const cookies = await this.getValidCookies();
-            const response = await this.http.request({
+            const response = await this._requestUms({
                 url: 'https://ums.asu.edu.eg/StudentGrades/GetAllStudentAcademicYears',
                 method: 'GET',
                 headers: {
@@ -818,6 +1231,11 @@ export class UmsService {
             }
         }
 
+        if (!force) {
+            const offlineRes = this._shortCircuitIfOffline(cacheKey, (d) => this._isMeaningfulYearWork(d));
+            if (offlineRes) return offlineRes;
+        }
+
         try {
             const cookies = await this.getValidCookies();
             const culturedCookies = this._withCulture(cookies);
@@ -825,7 +1243,7 @@ export class UmsService {
             let response;
 
             if (yearId) {
-                response = await this.http.request({
+                response = await this._requestUms({
                     url,
                     method: 'POST',
                     headers: {
@@ -839,7 +1257,7 @@ export class UmsService {
                 });
             } else {
                 url = 'https://ums.asu.edu.eg/YearWorkGradesForStudent';
-                response = await this.http.request({
+                response = await this._requestUms({
                     url,
                     method: 'GET',
                     headers: {
@@ -901,9 +1319,14 @@ export class UmsService {
             }
         }
 
+        if (!force) {
+            const offlineRes = this._shortCircuitIfOffline(cacheKey, (d) => this._isMeaningfulGPA(d));
+            if (offlineRes) return offlineRes;
+        }
+
         try {
             const cookies = await this.getValidCookies();
-            const response = await this.http.request({
+            const response = await this._requestUms({
                 url: 'https://ums.asu.edu.eg/StudentGrades',
                 method: 'GET',
                 headers: {
@@ -959,9 +1382,14 @@ export class UmsService {
             }
         }
 
+        if (!force) {
+            const offlineRes = this._shortCircuitIfOffline(cacheKey, (d) => this._isMeaningfulCourses(d));
+            if (offlineRes) return offlineRes;
+        }
+
         try {
             const cookies = await this.getValidCookies();
-            const response = await this.http.request({
+            const response = await this._requestUms({
                 url: 'https://ums.asu.edu.eg/UserInformation/CurrentCourse',
                 method: 'GET',
                 headers: {
@@ -997,9 +1425,14 @@ export class UmsService {
             }
         }
 
+        if (!force) {
+            const offlineRes = this._shortCircuitIfOffline(cacheKey, (d) => this._isMeaningfulMyAccount(d));
+            if (offlineRes) return offlineRes;
+        }
+
         try {
             const cookies = await this.getValidCookies();
-            const response = await this.http.request({
+            const response = await this._requestUms({
                 url: 'https://ums.asu.edu.eg/UserInformation/MyAccount',
                 method: 'GET',
                 headers: {
@@ -1026,7 +1459,7 @@ export class UmsService {
      */
     async getQuestionnaires() {
         const cookies = await this.getValidCookies();
-        const response = await this.http.request({
+        const response = await this._requestUms({
             url: 'https://ums.asu.edu.eg/Questionnaires',
             method: 'GET',
             headers: {
@@ -1057,7 +1490,7 @@ export class UmsService {
         const fallbackId = idMatch ? idMatch[1] : null;
 
         const cookies = await this.getValidCookies();
-        const response = await this.http.request({
+        const response = await this._requestUms({
             url: `https://ums.asu.edu.eg${pathUrl}`,
             method: 'GET',
             headers: {
@@ -1081,7 +1514,7 @@ export class UmsService {
             try {
                 const assignJson = JSON.stringify(parsed.taAssignIds);
                 const taUrl = `https://ums.asu.edu.eg/Questionnaires/GetInstructorCourseTAs?AssignIds=${encodeURIComponent(assignJson)}`;
-                const taRes = await this.http.request({
+                const taRes = await this._requestUms({
                     url: taUrl,
                     method: 'GET',
                     headers: {
@@ -1146,7 +1579,7 @@ export class UmsService {
             ? `https://ums.asu.edu.eg/Questionnaires/solveQuestionnaire/${questionnaireId}?courseId=${courseId}`
             : `https://ums.asu.edu.eg/Questionnaires/solveQuestionnaire/${questionnaireId}`;
 
-        const response = await this.http.request({
+        const response = await this._requestUms({
             url: 'https://ums.asu.edu.eg/Questionnaires/SaveAnswer',
             method: 'POST',
             headers: {

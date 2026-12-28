@@ -22,14 +22,18 @@ export class HttpClient {
     }
 
     async _executeNative(options) {
-        const res = await this.capacitorHttp.request({
+        const nativeOptions = {
             url: options.url,
             method: options.method || 'GET',
             headers: options.headers || {},
             data: options.data,
             params: options.params,
-            disableRedirects: options.disableRedirects || false
-        });
+            disableRedirects: options.disableRedirects || false,
+            connectTimeout: options.connectTimeout ?? 5000,
+            readTimeout: options.readTimeout ?? 25000
+        };
+
+        const res = await this.capacitorHttp.request(nativeOptions);
 
         return {
             status: res.status,
@@ -57,21 +61,33 @@ export class HttpClient {
         if (options.disableRedirects) {
             fetchOptions.redirect = 'manual';
         }
-        
-        const res = await fetch(options.url, fetchOptions);
-        
-        const resHeaders = {};
-        res.headers.forEach((value, key) => {
-            resHeaders[key] = value;
-        });
-        
-        return {
-            status: res.status,
-            headers: resHeaders,
-            data: null,
-            json: async () => res.json(),
-            text: async () => res.text()
-        };
+
+        const timeoutMs = options.readTimeout ?? 25000;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timer = null;
+        if (controller && timeoutMs > 0) {
+            fetchOptions.signal = controller.signal;
+            timer = setTimeout(() => controller.abort(), timeoutMs);
+        }
+
+        try {
+            const res = await fetch(options.url, fetchOptions);
+            
+            const resHeaders = {};
+            res.headers.forEach((value, key) => {
+                resHeaders[key] = value;
+            });
+            
+            return {
+                status: res.status,
+                headers: resHeaders,
+                data: null,
+                json: async () => res.json(),
+                text: async () => res.text()
+            };
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
     }
 
     // --- Static Cookie Utility Methods ---

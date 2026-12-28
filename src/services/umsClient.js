@@ -1,10 +1,37 @@
 const axios = require('axios');
+const https = require('https');
+const tls = require('tls');
 const cheerio = require('cheerio');
 const FormData = require('form-data');
 
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0';
-const UMS_BASE_URL = 'https://ums.asu.edu.eg';
+const UMS_HOST = 'ums.asu.edu.eg';
+const UMS_PORT = 443;
+const UMS_BASE_URL = `https://${UMS_HOST}`;
 const UMS_PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$#!%*?&])[A-Za-z\d@$#!%*?&]{8,}$/;
+
+const UMS_CONNECT_TIMEOUT_MS = 5000;
+const UMS_READ_TIMEOUT_MS = 25000;
+const UMS_PROBE_CONNECT_TIMEOUT_MS = 4500;
+const UMS_PROBE_RESPONSE_TIMEOUT_MS = 5000;
+const OFFLINE_CIRCUIT_TTL_MS = 15000;
+const ONLINE_STATUS_TTL_MS = 12000;
+
+const OFFLINE_HTTP_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526]);
+const CONNECT_ERROR_CODES = new Set([
+    'ECONNREFUSED',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ECONNRESET',
+    'ETIMEDOUT',
+    'EPIPE',
+    'EHOSTDOWN',
+    'ENETDOWN',
+    'ERR_SOCKET_CONNECTION_TIMEOUT',
+    'UMS_CONNECT_TIMEOUT'
+]);
 
 class PasswordResetRequiredError extends Error {
     constructor(resetInfo = {}, cookies = '') {
@@ -23,6 +50,371 @@ class InvalidCredentialsError extends Error {
         this.code = 'INVALID_CREDENTIALS';
     }
 }
+
+class UmsOfflineError extends Error {
+    constructor(
+        message = 'نظام UMS الرسمي متوقف حالياً ولا يستجيب. يرجى المحاولة لاحقاً عند عودة الموقع للعمل.',
+        reason = 'unreachable',
+        statusCode = null
+    ) {
+        super(message);
+        this.name = 'UmsOfflineError';
+        this.code = 'UMS_OFFLINE';
+        this.reason = reason;
+        this.statusCode = statusCode;
+        this.isUmsOffline = true;
+    }
+}
+
+const mapNetworkErrorToReason = (code) => {
+    switch (code) {
+        case 'ENOTFOUND':
+        case 'EAI_AGAIN':
+            return 'dns_error';
+        case 'ECONNREFUSED':
+            return 'connection_refused';
+        case 'EHOSTUNREACH':
+        case 'ENETUNREACH':
+        case 'EHOSTDOWN':
+        case 'ENETDOWN':
+            return 'host_unreachable';
+        case 'UMS_CONNECT_TIMEOUT':
+        case 'ETIMEDOUT':
+        case 'ERR_SOCKET_CONNECTION_TIMEOUT':
+            return 'connect_timeout';
+        case 'ECONNRESET':
+        case 'EPIPE':
+            return 'connection_reset';
+        default:
+            return 'unreachable';
+    }
+};
+
+// Shared short-lived circuit breaker state for UMS reachability
+let umsHealthState = {
+    online: null, // null = unknown, true = online, false = offline
+    slow: false,
+    reason: null,
+    statusCode: null,
+    latencyMs: 0,
+    checkedAt: 0
+};
+let inFlightHealthProbe = null;
+
+const markUmsOnline = (latencyMs = 0, slow = false, statusCode = null) => {
+    umsHealthState = {
+        online: true,
+        slow: Boolean(slow),
+        reason: slow ? 'slow_response' : null,
+        statusCode,
+        latencyMs,
+        checkedAt: Date.now()
+    };
+};
+
+const markUmsOffline = (reason = 'unreachable', statusCode = null, latencyMs = 0) => {
+    umsHealthState = {
+        online: false,
+        slow: false,
+        reason,
+        statusCode,
+        latencyMs,
+        checkedAt: Date.now()
+    };
+};
+
+const getUmsHealthSnapshot = () => ({
+    online: umsHealthState.online,
+    slow: umsHealthState.slow,
+    reason: umsHealthState.reason,
+    statusCode: umsHealthState.statusCode,
+    latencyMs: umsHealthState.latencyMs,
+    checkedAt: umsHealthState.checkedAt ? new Date(umsHealthState.checkedAt).toISOString() : null
+});
+
+const isUmsKnownOffline = () => {
+    if (umsHealthState.online !== false) return false;
+    return (Date.now() - umsHealthState.checkedAt) < OFFLINE_CIRCUIT_TTL_MS;
+};
+
+/**
+ * Custom HTTPS agent that enforces a strict TCP+TLS connect timeout (5s)
+ * completely separate from the generous HTTP read timeout (25s).
+ * This detects a dead/offline UMS server quickly without false-flagging slow pages.
+ */
+class ConnectTimeoutHttpsAgent extends https.Agent {
+    constructor(options = {}) {
+        super(options);
+        this.connectTimeoutMs = options.connectTimeoutMs || UMS_CONNECT_TIMEOUT_MS;
+    }
+
+    createConnection(options, callback) {
+        const socket = super.createConnection(options, callback);
+        let settled = false;
+
+        const connectTimer = setTimeout(() => {
+            if (!settled && !socket.destroyed) {
+                settled = true;
+                const err = new Error(`UMS TCP/TLS connect timeout after ${this.connectTimeoutMs}ms`);
+                err.code = 'UMS_CONNECT_TIMEOUT';
+                socket.destroy(err);
+            }
+        }, this.connectTimeoutMs);
+        if (connectTimer.unref) connectTimer.unref();
+
+        const clearTimer = () => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(connectTimer);
+            }
+        };
+
+        socket.once('secureConnect', clearTimer);
+        socket.once('error', clearTimer);
+        socket.once('close', clearTimer);
+        return socket;
+    }
+}
+
+const umsHttpsAgent = new ConnectTimeoutHttpsAgent({
+    keepAlive: true,
+    keepAliveMsecs: 15000,
+    maxSockets: 12,
+    connectTimeoutMs: UMS_CONNECT_TIMEOUT_MS
+});
+
+const umsAxios = axios.create({
+    httpsAgent: umsHttpsAgent,
+    timeout: UMS_READ_TIMEOUT_MS
+});
+
+umsAxios.interceptors.response.use(
+    (response) => {
+        if (OFFLINE_HTTP_STATUSES.has(response.status)) {
+            const reason = `http_${response.status}`;
+            markUmsOffline(reason, response.status, 0);
+            throw new UmsOfflineError(
+                `نظام UMS الرسمي متوقف حالياً (خطأ خادم ${response.status}). يرجى المحاولة لاحقاً.`,
+                reason,
+                response.status
+            );
+        }
+        markUmsOnline(0, false, response.status);
+        return response;
+    },
+    (error) => {
+        if (error && error.code === 'UMS_OFFLINE') {
+            return Promise.reject(error);
+        }
+
+        const status = error?.response?.status;
+        if (status) {
+            if (OFFLINE_HTTP_STATUSES.has(status)) {
+                const reason = `http_${status}`;
+                markUmsOffline(reason, status, 0);
+                return Promise.reject(new UmsOfflineError(
+                    `نظام UMS الرسمي متوقف حالياً (خطأ خادم ${status}). يرجى المحاولة لاحقاً.`,
+                    reason,
+                    status
+                ));
+            }
+            // Any other HTTP response (3xx, 4xx, 500 on a specific page) means UMS IS online
+            markUmsOnline(0, false, status);
+            return Promise.reject(error);
+        }
+
+        const errCode = error?.code || error?.cause?.code || '';
+        if (CONNECT_ERROR_CODES.has(errCode)) {
+            const reason = mapNetworkErrorToReason(errCode);
+            markUmsOffline(reason, null, 0);
+            const msg = reason === 'dns_error'
+                ? 'تعذر الوصول إلى موقع نظام UMS الرسمي (ums.asu.edu.eg). تحقق من اتصال الإنترنت أو حاول لاحقاً.'
+                : 'نظام UMS الرسمي (ums.asu.edu.eg) متوقف حالياً ولا يستجيب. يرجى المحاولة لاحقاً.';
+            return Promise.reject(new UmsOfflineError(msg, reason, null));
+        }
+
+        if (errCode === 'ECONNABORTED') {
+            // Connected successfully, but page took >25s to answer.
+            // Do NOT trip the global offline circuit breaker — UMS is just very slow.
+            const slowErr = new Error('استغرق نظام UMS وقتاً طويلاً للرد. يرجى المحاولة مرة أخرى.');
+            slowErr.code = 'UMS_SLOW_TIMEOUT';
+            return Promise.reject(slowErr);
+        }
+
+        return Promise.reject(error);
+    }
+);
+
+const isMaintenanceHtml = (html) => {
+    if (!html || typeof html !== 'string') return false;
+    const lower = html.toLowerCase();
+    return (
+        lower.includes('service unavailable') ||
+        lower.includes('http error 503') ||
+        lower.includes('app_offline') ||
+        lower.includes('under maintenance') ||
+        lower.includes('temporarily unavailable') ||
+        html.includes('تحت الصيانة') ||
+        html.includes('جاري الصيانة') ||
+        html.includes('الموقع غير متاح')
+    );
+};
+
+/**
+ * Two-stage fast UMS reachability probe:
+ *  - Stage 1 (TCP + TLS handshake, 4.5s max): immediately catches EHOSTUNREACH / ECONNREFUSED (~15-50ms)
+ *    and silent packet drop (4.5s).
+ *  - Stage 2 (HTTP HEAD status line on the same TLS socket, 5s max):
+ *      * 2xx / 3xx (redirects!) / 4xx / 500 -> ONLINE (zero false flags on redirects!)
+ *      * 502 / 503 / 504 / 520-526 -> OFFLINE
+ *      * Timeout AFTER TLS already succeeded -> ONLINE & SLOW (zero false flags when UMS is slow!)
+ */
+const checkUmsReachability = async ({
+    force = false,
+    host = UMS_HOST,
+    port = UMS_PORT,
+    path = '/App/Login_Form',
+    connectTimeoutMs = UMS_PROBE_CONNECT_TIMEOUT_MS,
+    responseTimeoutMs = UMS_PROBE_RESPONSE_TIMEOUT_MS,
+    rejectUnauthorized = true,
+    updateCircuit = true
+} = {}) => {
+    const isDefaultTarget = host === UMS_HOST && port === UMS_PORT && updateCircuit;
+
+    if (isDefaultTarget && !force && umsHealthState.online !== null) {
+        const age = Date.now() - umsHealthState.checkedAt;
+        const ttl = umsHealthState.online ? ONLINE_STATUS_TTL_MS : OFFLINE_CIRCUIT_TTL_MS;
+        if (age < ttl) {
+            return { ...getUmsHealthSnapshot(), fromCache: true };
+        }
+    }
+
+    if (isDefaultTarget && !force && inFlightHealthProbe) {
+        return inFlightHealthProbe;
+    }
+
+    const runProbe = () => new Promise((resolve) => {
+        const startedAt = Date.now();
+        let finished = false;
+        let tlsConnected = false;
+        let responseBuffer = '';
+        let connectTimer = null;
+        let responseTimer = null;
+
+        const cleanup = () => {
+            if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+            if (responseTimer) { clearTimeout(responseTimer); responseTimer = null; }
+        };
+
+        const finish = ({ online, slow = false, reason = null, statusCode = null }) => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            if (socket && !socket.destroyed) {
+                socket.destroy();
+            }
+            const latencyMs = Date.now() - startedAt;
+            if (isDefaultTarget) {
+                if (online) {
+                    markUmsOnline(latencyMs, slow, statusCode);
+                } else {
+                    markUmsOffline(reason || 'unreachable', statusCode, latencyMs);
+                }
+            }
+            resolve({
+                online,
+                slow,
+                reason,
+                statusCode,
+                latencyMs,
+                checkedAt: new Date().toISOString(),
+                fromCache: false
+            });
+        };
+
+        const socket = tls.connect({
+            host,
+            port,
+            servername: host,
+            rejectUnauthorized
+        });
+
+        connectTimer = setTimeout(() => {
+            if (!tlsConnected) {
+                finish({ online: false, reason: 'connect_timeout' });
+            }
+        }, connectTimeoutMs);
+        if (connectTimer.unref) connectTimer.unref();
+
+        socket.once('secureConnect', () => {
+            tlsConnected = true;
+            if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+
+            // Start response header wait timer: if this fires, TCP+TLS already succeeded -> slow, NOT offline!
+            responseTimer = setTimeout(() => {
+                finish({ online: true, slow: true, reason: 'slow_response', statusCode: null });
+            }, responseTimeoutMs);
+            if (responseTimer.unref) responseTimer.unref();
+
+            socket.write(
+                `HEAD ${path} HTTP/1.1\r\n` +
+                `Host: ${host}\r\n` +
+                `User-Agent: ${USER_AGENT}\r\n` +
+                `Accept: */*\r\n` +
+                `Connection: close\r\n\r\n`
+            );
+        });
+
+        socket.on('data', (chunk) => {
+            responseBuffer += chunk.toString('latin1');
+            const match = responseBuffer.match(/^HTTP\/\d\.\d\s+(\d{3})/i);
+            if (match) {
+                const statusCode = parseInt(match[1], 10);
+                if (OFFLINE_HTTP_STATUSES.has(statusCode)) {
+                    finish({ online: false, reason: `http_${statusCode}`, statusCode });
+                } else {
+                    // 2xx, 3xx redirects, 4xx, or 500 on HEAD all prove the UMS web server is up!
+                    const elapsed = Date.now() - startedAt;
+                    finish({ online: true, slow: elapsed > 3000, reason: null, statusCode });
+                }
+            } else if (responseBuffer.length > 512) {
+                // Received non-empty data over TLS -> server is alive
+                finish({ online: true, slow: false, reason: null, statusCode: null });
+            }
+        });
+
+        socket.once('error', (err) => {
+            const code = err?.code || '';
+            if (!tlsConnected) {
+                finish({ online: false, reason: mapNetworkErrorToReason(code) });
+            } else {
+                // Connected via TLS, then server reset/dropped connection before replying
+                finish({ online: false, reason: mapNetworkErrorToReason(code || 'ECONNRESET') });
+            }
+        });
+
+        socket.once('close', () => {
+            if (!finished) {
+                if (tlsConnected) {
+                    finish({ online: false, reason: 'connection_reset' });
+                } else {
+                    finish({ online: false, reason: 'unreachable' });
+                }
+            }
+        });
+    });
+
+    const probePromise = runProbe();
+    if (isDefaultTarget) {
+        inFlightHealthProbe = probePromise;
+        probePromise.finally(() => {
+            if (inFlightHealthProbe === probePromise) {
+                inFlightHealthProbe = null;
+            }
+        });
+    }
+    return probePromise;
+};
 
 const COOKIE_ATTRS = new Set([
     'path', 'domain', 'expires', 'max-age', 'secure', 'httponly', 'samesite', 'priority'
@@ -233,7 +625,7 @@ const validateNewPassword = (newPassword, confirmPassword, oldPassword = null) =
 
 const fetchPasswordResetPage = async (cookies, culture = 'ar', targetUrl = `${UMS_BASE_URL}/App/SetPassword`) => {
     const resolvedUrl = resolveUmsUrl(targetUrl || '/App/SetPassword');
-    const response = await axios.get(resolvedUrl, {
+    const response = await umsAxios.get(resolvedUrl, {
         headers: {
             'User-Agent': USER_AGENT,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -251,6 +643,7 @@ const fetchPasswordResetPage = async (cookies, culture = 'ar', targetUrl = `${UM
 /**
  * Logs into UMS and returns the session cookies.
  * Throws PasswordResetRequiredError if UMS redirects to /App/SetPassword.
+ * Throws UmsOfflineError if UMS is unreachable or returning gateway/maintenance errors.
  * @param {string} username
  * @param {string} password
  * @returns {Promise<string>} The session cookies
@@ -259,7 +652,7 @@ const loginToUMS = async (username, password) => {
     const loginUrl = `${UMS_BASE_URL}/App/Login_Form`;
 
     // 1. Initial GET request to obtain CSRF token and initial cookies
-    const getResponse = await axios.get(loginUrl, {
+    const getResponse = await umsAxios.get(loginUrl, {
         headers: {
             'User-Agent': USER_AGENT,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -267,10 +660,15 @@ const loginToUMS = async (username, password) => {
     });
 
     const initialCookies = extractCookies(getResponse.headers['set-cookie']);
-    const $get = cheerio.load(getResponse.data);
+    const getHtml = typeof getResponse.data === 'string' ? getResponse.data : '';
+    const $get = cheerio.load(getHtml);
     const requestVerificationToken = $get('input[name="__RequestVerificationToken"]').val();
 
     if (!requestVerificationToken) {
+        if (isMaintenanceHtml(getHtml)) {
+            markUmsOffline('maintenance', getResponse.status, 0);
+            throw new UmsOfflineError('نظام UMS الرسمي قيد الصيانة أو متوقف حالياً. يرجى المحاولة لاحقاً.', 'maintenance', getResponse.status);
+        }
         throw new Error('Failed to extract __RequestVerificationToken');
     }
 
@@ -283,7 +681,7 @@ const loginToUMS = async (username, password) => {
     formData.append('password', password);
     formData.append('RememberMe', 'false');
 
-    const postResponse = await axios.post(loginUrl, formData, {
+    const postResponse = await umsAxios.post(loginUrl, formData, {
         headers: {
             ...formData.getHeaders(),
             'User-Agent': USER_AGENT,
@@ -297,11 +695,19 @@ const loginToUMS = async (username, password) => {
     });
 
     if (postResponse.status >= 500) {
+        if (OFFLINE_HTTP_STATUSES.has(postResponse.status)) {
+            markUmsOffline(`http_${postResponse.status}`, postResponse.status, 0);
+            throw new UmsOfflineError(`نظام UMS الرسمي متوقف حالياً (خطأ ${postResponse.status}).`, `http_${postResponse.status}`, postResponse.status);
+        }
         throw new Error(`UMS server error (${postResponse.status})`);
     }
 
     if (postResponse.status !== 302 && postResponse.status !== 301 && postResponse.status !== 303) {
         const html = typeof postResponse.data === 'string' ? postResponse.data : '';
+        if (isMaintenanceHtml(html)) {
+            markUmsOffline('maintenance', postResponse.status, 0);
+            throw new UmsOfflineError('نظام UMS الرسمي قيد الصيانة أو متوقف حالياً. يرجى المحاولة لاحقاً.', 'maintenance', postResponse.status);
+        }
         const msgs = extractTempDataMessages(html);
         throw new InvalidCredentialsError(msgs.error || 'تغيّرت كلمة مرور حسابك في نظام UMS أو أن بيانات الدخول غير صحيحة.');
     }
@@ -318,7 +724,7 @@ const loginToUMS = async (username, password) => {
     // Case 2: Login redirects to another page (e.g. /UserInformation/MyAccount) which then redirects to /App/SetPassword
     if (redirectLocation) {
         try {
-            const probeResponse = await axios.get(resolveUmsUrl(redirectLocation), {
+            const probeResponse = await umsAxios.get(resolveUmsUrl(redirectLocation), {
                 headers: {
                     'User-Agent': USER_AGENT,
                     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -391,7 +797,7 @@ const submitPasswordReset = async ({
         params.append('NewPassword', newPassword);
         params.append('ConfirmPassword', confirmPassword);
 
-        return axios.post(`${UMS_BASE_URL}/App/SetPassword`, params.toString(), {
+        return umsAxios.post(`${UMS_BASE_URL}/App/SetPassword`, params.toString(), {
             headers: {
                 'User-Agent': USER_AGENT,
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -423,7 +829,7 @@ const submitPasswordReset = async ({
         const location = postResponse.headers['location'] || '';
 
         if (isPasswordResetUrl(location)) {
-            const followRes = await axios.get(resolveUmsUrl(location), {
+            const followRes = await umsAxios.get(resolveUmsUrl(location), {
                 headers: {
                     'User-Agent': USER_AGENT,
                     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -520,7 +926,7 @@ const verifyNewPasswordLogin = async ({
         let serverError = '';
         if (redirectLocation) {
             try {
-                const followRes = await axios.get(resolveUmsUrl(redirectLocation), {
+                const followRes = await umsAxios.get(resolveUmsUrl(redirectLocation), {
                     headers: {
                         'User-Agent': USER_AGENT,
                         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -559,6 +965,14 @@ module.exports = {
     UMS_PASSWORD_REGEX,
     PasswordResetRequiredError,
     InvalidCredentialsError,
+    UmsOfflineError,
+    umsAxios,
+    checkUmsReachability,
+    isUmsKnownOffline,
+    getUmsHealthSnapshot,
+    markUmsOnline,
+    markUmsOffline,
+    isMaintenanceHtml,
     extractCookies,
     mergeCookies,
     withCulture,

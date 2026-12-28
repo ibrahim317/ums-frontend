@@ -899,5 +899,346 @@ body.dark-mode .password-reset-success {
     }
 }
 
+/* Explicit UMS Offline Indicator Pill (Top Navbar) */
+.nav-ums-offline-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(220, 38, 38, 0.12);
+    border: 1px solid rgba(220, 38, 38, 0.35);
+    color: #B91C1C;
+    font-family: var(--font-primary);
+    font-size: 0.75rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.2s, border-color 0.2s, transform 0.15s;
+    white-space: nowrap;
+}
+
+.nav-ums-offline-pill:hover {
+    background: rgba(220, 38, 38, 0.2);
+}
+
+.nav-ums-offline-pill:disabled {
+    opacity: 0.7;
+    cursor: wait;
+}
+
+body.dark-mode .nav-ums-offline-pill {
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(248, 113, 113, 0.4);
+    color: #FCA5A5;
+}
+
+.ums-offline-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #DC2626;
+    box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.55);
+    animation: umsOfflinePulse 2s infinite;
+    flex-shrink: 0;
+}
+
+body.dark-mode .ums-offline-dot {
+    background: #F87171;
+}
+
+@keyframes umsOfflinePulse {
+    0% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.55); }
+    70% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0); }
+}
+
+/* Explicit UMS Offline Banner (Dashboard Panel) */
+.ums-offline-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    background: linear-gradient(135deg, rgba(220, 38, 38, 0.08) 0%, rgba(245, 158, 11, 0.08) 100%);
+    border: 1px solid rgba(220, 38, 38, 0.28);
+    border-right: 4px solid #DC2626;
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 18px;
+}
+
+body.dark-mode .ums-offline-banner {
+    background: linear-gradient(135deg, rgba(239, 68, 68, 0.14) 0%, rgba(245, 158, 11, 0.1) 100%);
+    border-color: rgba(248, 113, 113, 0.35);
+    border-right-color: #F87171;
+}
+
+.ums-offline-banner-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    flex: 1;
+    min-width: 220px;
+}
+
+.ums-offline-banner-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: rgba(220, 38, 38, 0.12);
+    color: #DC2626;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+body.dark-mode .ums-offline-banner-icon {
+    background: rgba(248, 113, 113, 0.18);
+    color: #FCA5A5;
+}
+
+.ums-offline-banner-text {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.ums-offline-banner-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.ums-offline-banner-title-row strong {
+    font-size: 0.94rem;
+    font-weight: 700;
+    color: #991B1B;
+}
+
+body.dark-mode .ums-offline-banner-title-row strong {
+    color: #FCA5A5;
+}
+
+.ums-offline-banner-time {
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+    font-weight: 500;
+}
+
+.ums-offline-banner-text p {
+    margin: 0;
+    font-size: 0.84rem;
+    color: var(--text-primary);
+    line-height: 1.55;
+    opacity: 0.9;
+}
+
+.ums-offline-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.ums-offline-recheck-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(220, 38, 38, 0.35);
+    background: var(--card-bg);
+    color: #B91C1C;
+    font-family: var(--font-primary);
+    font-size: 0.82rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    white-space: nowrap;
+}
+
+.ums-offline-recheck-btn:hover:not(:disabled) {
+    background: rgba(220, 38, 38, 0.1);
+}
+
+.ums-offline-recheck-btn:disabled {
+    opacity: 0.7;
+    cursor: wait;
+}
+
+.ums-offline-recheck-btn.spinning svg {
+    animation: spin 0.9s linear infinite;
+}
+
+body.dark-mode .ums-offline-recheck-btn {
+    background: rgba(17, 24, 39, 0.55);
+    border-color: rgba(248, 113, 113, 0.4);
+    color: #FCA5A5;
+}
+
+body.dark-mode .ums-offline-recheck-btn:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.2);
+}
+
+/* Dedicated UMS Offline Empty State Card */
+.ums-offline-empty-card {
+    text-align: center;
+    padding: 36px 24px;
+    margin: 18px auto;
+    max-width: 520px;
+    background: var(--card-bg);
+    border: 1px solid rgba(220, 38, 38, 0.28);
+    border-radius: 12px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.06);
+}
+
+body.dark-mode .ums-offline-empty-card {
+    border-color: rgba(248, 113, 113, 0.3);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+}
+
+.ums-offline-empty-icon {
+    width: 60px;
+    height: 60px;
+    border-radius: 50%;
+    margin: 0 auto 16px;
+    background: rgba(220, 38, 38, 0.1);
+    color: #DC2626;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+body.dark-mode .ums-offline-empty-icon {
+    background: rgba(248, 113, 113, 0.16);
+    color: #FCA5A5;
+}
+
+.ums-offline-empty-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 700;
+    background: rgba(220, 38, 38, 0.12);
+    color: #B91C1C;
+    margin-bottom: 12px;
+}
+
+body.dark-mode .ums-offline-empty-badge {
+    background: rgba(239, 68, 68, 0.18);
+    color: #FCA5A5;
+}
+
+.ums-offline-empty-card h3 {
+    margin: 0 0 10px;
+    font-size: 1.15rem;
+    font-weight: 800;
+    color: var(--text-primary);
+}
+
+.ums-offline-empty-card p {
+    margin: 0 0 22px;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+    line-height: 1.7;
+}
+
+.ums-offline-empty-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.ums-offline-empty-actions .primary-btn,
+.ums-offline-empty-actions .secondary-btn {
+    width: auto;
+    min-width: 150px;
+    padding: 10px 18px;
+    border-radius: 8px;
+}
+
+/* Login view UMS Offline Error Box */
+.login-error.ums-offline-error {
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(220, 38, 38, 0.4);
+    border-right: 4px solid #DC2626;
+    color: #991B1B;
+    text-align: right;
+    line-height: 1.6;
+    padding: 12px 14px;
+    border-radius: 8px;
+}
+
+body.dark-mode .login-error.ums-offline-error {
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #FECACA;
+}
+
+/* Login view informational offline sign-in notice */
+.login-ums-offline-notice {
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.1) 0%, rgba(220, 38, 38, 0.08) 100%);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    border-right: 4px solid #D97706;
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 18px;
+    text-align: right;
+}
+
+body.dark-mode .login-ums-offline-notice {
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.16) 0%, rgba(239, 68, 68, 0.12) 100%);
+    border-color: rgba(251, 191, 36, 0.4);
+    border-right-color: #FBBF24;
+}
+
+.login-ums-offline-notice-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 5px;
+}
+
+.login-ums-offline-notice-header strong {
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: #92400E;
+}
+
+body.dark-mode .login-ums-offline-notice-header strong {
+    color: #FDE68A;
+}
+
+.login-ums-offline-notice p {
+    margin: 0;
+    font-size: 0.8rem;
+    color: var(--text-primary);
+    line-height: 1.55;
+    opacity: 0.9;
+}
+
+@media (max-width: 600px) {
+    .ums-offline-banner {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .ums-offline-banner-actions {
+        width: 100%;
+    }
+
+    .ums-offline-recheck-btn {
+        width: 100%;
+    }
+}
+
 
 

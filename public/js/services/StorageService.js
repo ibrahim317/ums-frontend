@@ -57,6 +57,7 @@ export class StorageService {
     clearUserSession() {
         this.removeItem('ums_token');
         this.removeItem('ums_credentials');
+        this.removeItem('ums_pending_verification');
         
         // Remove all cache items
         for (let i = this.storage.length - 1; i >= 0; i--) {
