@@ -1,21 +1,35 @@
 import { appState } from './AppState.js';
 
 /**
- * UpdaterService - Manages OTA App Update checks from GitHub, coordinates with the
- * Capacitor AppUpdater plugin, and controls modal / page progress bars.
+ * GitHub and the installation dialog are exclusively for full APK releases.
+ * Android owns web downloads, verification, activation and startup recovery.
  */
 export class UpdaterService {
     constructor() {
         this.fetchedVersion = null;
         this.isChecking = false;
         this.isDownloading = false;
-        try {
-            localStorage.removeItem('dismissed_update_version');
-        } catch (e) {
-            // Ignore storage errors
-        }
+        this.native = window.Capacitor?.Plugins?.AppUpdater;
+        this.lastCheck = 0;
         this.initProgressListeners();
         this.initLifecycleListeners();
+    }
+
+    async versionInfo() {
+        if (!this.native?.getVersionInfo) return null;
+        const info = await this.native.getVersionInfo();
+        appState.scheduleContactCard = info.scheduleContactCard !== false;
+        return info;
+    }
+
+    async webReady() {
+        if (!this.native?.webReady) return;
+        try {
+            await this.native.webReady();
+            await this.versionInfo();
+        } catch {
+            // A missing native bridge must never prevent offline startup.
+        }
     }
 
     /**
@@ -159,6 +173,7 @@ export class UpdaterService {
         };
 
         closeBtn.onclick = () => {
+            try { localStorage.setItem('dismissed_update_version', version); } catch {}
             updateModal.classList.add('hidden');
         };
 
@@ -170,6 +185,11 @@ export class UpdaterService {
      */
     async checkUpdates(isManual = false) {
         if (this.isChecking || this.isDownloading) return;
+        const now = Date.now();
+        if (!isManual) {
+            try { this.lastCheck = Number(localStorage.getItem('last_apk_check')) || this.lastCheck; } catch {}
+            if (this.lastCheck && now >= this.lastCheck && now - this.lastCheck < 6 * 3600_000) return;
+        }
         this.isChecking = true;
 
         const updateStatusLi = document.getElementById('update-status-li');
@@ -186,6 +206,8 @@ export class UpdaterService {
         }
 
         try {
+            const installed = await this.versionInfo();
+            const current = installed?.version || appState.CURRENT_APP_VERSION;
             const response = await fetch('https://api.github.com/repos/ibrahim317/ums-frontend/releases/latest');
             if (!response.ok) throw new Error('GitHub API error');
 
@@ -193,7 +215,9 @@ export class UpdaterService {
             const latestVersion = release.tag_name || '';
             const latestVersionClean = latestVersion.replace(/^v/i, '');
 
-            const isNewer = this.isNewerVersion(latestVersionClean, appState.CURRENT_APP_VERSION);
+            this.lastCheck = now;
+            try { localStorage.setItem('last_apk_check', String(now)); } catch {}
+            const isNewer = this.isNewerVersion(latestVersionClean, current);
 
             if (isNewer) {
                 const targetAssetName = `SGP-v${latestVersionClean}.apk`;
@@ -255,7 +279,9 @@ export class UpdaterService {
 
                     const updateModal = document.getElementById('update-modal');
                     const isModalAlreadyOpen = updateModal && !updateModal.classList.contains('hidden');
-                    if (isManual || !isModalAlreadyOpen) {
+                    let dismissed = false;
+                    try { dismissed = localStorage.getItem('dismissed_update_version') === latestVersion; } catch {}
+                    if (isManual || (!dismissed && !isModalAlreadyOpen)) {
                         this.showUpdateModal(latestVersion, downloadUrl, sizeBytes);
                     }
                 } else {

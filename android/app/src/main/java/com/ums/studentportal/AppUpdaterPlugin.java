@@ -1,10 +1,8 @@
 package com.ums.studentportal;
 
 import android.app.DownloadManager;
-import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -23,10 +21,21 @@ import java.io.File;
 public class AppUpdaterPlugin extends Plugin {
 
     @PluginMethod
+    public void getVersionInfo(PluginCall call) {
+        call.resolve(WebUpdates.get(getContext()).info());
+    }
+
+    @PluginMethod
+    public void webReady(PluginCall call) {
+        WebUpdates.get(getContext()).markReady();
+        call.resolve();
+    }
+
+    @PluginMethod
     public void downloadAndInstallApk(PluginCall call) {
         String url = call.getString("url");
-        if (url == null || url.isEmpty()) {
-            call.reject("URL is required");
+        if (url == null || !url.matches("https://github\\.com/ibrahim317/ums-frontend/releases/download/v?[0-9.]+/SGP-v[0-9.]+\\.apk")) {
+            call.reject("Expected a GitHub APK release");
             return;
         }
 
@@ -48,36 +57,18 @@ public class AppUpdaterPlugin extends Plugin {
             DownloadManager downloadManager = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
             final long downloadId = downloadManager.enqueue(request);
 
-            // Register BroadcastReceiver to handle installation once download completes
-            BroadcastReceiver onComplete = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context c, Intent intent) {
-                    long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
-                    if (downloadId == id) {
-                        try {
-                            context.unregisterReceiver(this);
-                        } catch (Exception e) {
-                            // Already unregistered
-                        }
-                        installApk(context, destinationFile);
-                        JSObject ret = new JSObject();
-                        ret.put("success", true);
-                        call.resolve(ret);
-                    }
-                }
-            };
-            
-            context.registerReceiver(onComplete, new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE));
-
-            // Monitor download progress
+            // Use the same DownloadManager query for progress and completion.
             final Handler handler = new Handler(Looper.getMainLooper());
             final Runnable progressRunnable = new Runnable() {
                 @Override
                 public void run() {
                     DownloadManager.Query query = new DownloadManager.Query();
                     query.setFilterById(downloadId);
-                    Cursor cursor = downloadManager.query(query);
-                    if (cursor != null && cursor.moveToFirst()) {
+                    try (Cursor cursor = downloadManager.query(query)) {
+                        if (cursor == null || !cursor.moveToFirst()) {
+                            call.reject("APK download cancelled");
+                            return;
+                        }
                         int statusCol = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
                         int status = statusCol != -1 ? cursor.getInt(statusCol) : -1;
 
@@ -95,11 +86,18 @@ public class AppUpdaterPlugin extends Plugin {
                             notifyListeners("downloadProgress", ret);
                         }
 
-                        if (status == DownloadManager.STATUS_SUCCESSFUL || status == DownloadManager.STATUS_FAILED) {
-                            cursor.close();
-                            return; // Stop polling
+                        if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                            installApk(context, destinationFile);
+                            call.resolve();
+                            return;
                         }
-                        cursor.close();
+                        if (status == DownloadManager.STATUS_FAILED) {
+                            call.reject("APK download failed");
+                            return;
+                        }
+                    } catch (Exception e) {
+                        call.reject("Cannot complete APK update", e);
+                        return;
                     }
                     handler.postDelayed(this, 500);
                 }

@@ -4,7 +4,8 @@
  */
 export class AppState {
     constructor() {
-        this.CURRENT_APP_VERSION = "2.1.1";
+        this.CURRENT_APP_VERSION = "2.2.0";
+        this.scheduleContactCard = true;
         this.clearAll();
     }
 

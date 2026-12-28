@@ -112,6 +112,7 @@ export class UpdateCredentialsController {
 
     close(userDismissed = false) {
         if (!this.modal) return;
+        if (this.passwordInput) this.passwordInput.value = '';
         this.modal.classList.add('hidden');
         this.isOpen = false;
         this.isSubmitting = false;
@@ -175,14 +176,14 @@ export class UpdateCredentialsController {
                 setTimeout(() => {
                     this.close(false);
                     if (typeof onSuccessCb === 'function') {
-                        onSuccessCb({ token: data.token, username: data.username || username, previousUsername, password });
+                        onSuccessCb({ token: data.token, username: data.username || username, previousUsername });
                     }
                 }, 700);
             } else if (data && data.passwordResetRequired) {
                 const onResetCb = this.onPasswordResetRequired;
                 this.close(false);
                 if (typeof onResetCb === 'function') {
-                    onResetCb({ ...data, username, currentPassword: password });
+                    onResetCb({ ...data, username });
                 }
             } else if (data && data.umsOffline) {
                 this.showError(data.error || 'نظام UMS الرسمي متوقف حالياً ولا يستجيب. يرجى المحاولة لاحقاً.');

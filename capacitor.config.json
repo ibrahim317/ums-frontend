@@ -2,6 +2,12 @@
   "appId": "com.ums.studentportal",
   "appName": "Student Grades Portal",
   "webDir": "public",
+  "loggingBehavior": "none",
+  "cordova": {
+    "preferences": {
+      "DisableDeploy": "true"
+    }
+  },
   "plugins": {
     "CapacitorHttp": {
       "enabled": true

@@ -17,13 +17,30 @@ import { UpdateCredentialsController } from './controllers/UpdateCredentialsCont
 import { ScheduleService } from './services/ScheduleService.js';
 import { ScheduleController } from './controllers/ScheduleController.js';
 import { Dialog } from './utils/Dialog.js';
+import { migrateCredentials } from './services/CredentialService.js';
+import { StorageService } from './services/StorageService.js';
+import { isAuthenticated } from './auth.js';
 
 /**
  * Main Application Bootstrapper
  * Orchestrates instantiating OOP controllers, initializing state,
  * and linking DOM event listeners on load.
  */
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
+    try {
+        await migrateCredentials(new StorageService());
+    } catch {
+        // Don't enter the dashboard with partially migrated credentials.
+        const message = document.createElement('p');
+        message.setAttribute('role', 'alert');
+        message.textContent = 'تعذّر تجهيز بياناتك. تأكد من توفر مساحة على الجهاز ثم أعد المحاولة. لا تحذف التطبيق أو تمسح بياناته.';
+        const retry = document.createElement('button');
+        retry.className = 'secondary-btn';
+        retry.textContent = 'إعادة المحاولة';
+        retry.addEventListener('click', () => location.reload());
+        document.querySelector('.login-card').replaceChildren(message, retry);
+        return;
+    }
     // 1. Initialize confirmation dialog controls
     Dialog.init();
 
@@ -33,6 +50,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 3. Initialize the Subject Search engine
     initSearch(async () => {
+        if (!isAuthenticated()) return;
         setSearchSyncing(true);
         try {
             // Fetch GPA if not cached
@@ -118,13 +136,16 @@ document.addEventListener('DOMContentLoaded', () => {
     // 6. Bind search button events in navigation header
     const searchNavBtn = document.getElementById('search-nav-btn');
     if (searchNavBtn && searchController) {
-        searchNavBtn.addEventListener('click', () => searchController.openSearch());
+        searchNavBtn.addEventListener('click', () => {
+            if (isAuthenticated()) searchController.openSearch();
+        });
     }
 
     // 7. Render saved credentials list
     savedAccountsController.render();
 
-    // 8. Boot page check auth status & check for app updates
+    // Signal local startup before any network-dependent result. Never reload an active session.
     authController.checkAuthStatus();
+    void updaterService.webReady();
     updaterService.checkUpdates(false);
 });

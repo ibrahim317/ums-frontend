@@ -1,6 +1,7 @@
 import { getSavedAccounts, removeAccount } from '../auth.js';
 import { ScheduleService } from '../services/ScheduleService.js';
 import { Dialog } from '../utils/Dialog.js';
+import { available, isAndroid } from '../services/CredentialService.js';
 
 /**
  * SavedAccountsController - Controls UI list of saved user accounts,
@@ -40,10 +41,10 @@ export class SavedAccountsController {
 
             item.innerHTML = `
                 <div class="saved-account-info">
-                    <div class="saved-account-avatar">${firstLetter}</div>
-                    <div class="saved-account-username">${acc.username}</div>
+                    <div class="saved-account-avatar"></div>
+                    <div class="saved-account-username"></div>
                 </div>
-                <button class="saved-account-remove-btn" title="حذف الحساب" data-username="${acc.username}">
+                <button class="saved-account-remove-btn" title="حذف الحساب">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <polyline points="3 6 5 6 21 6"></polyline>
                         <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -53,19 +54,21 @@ export class SavedAccountsController {
                 </button>
             `;
 
-            // Quick login on click
-            item.addEventListener('click', (e) => {
+            item.querySelector('.saved-account-avatar').textContent = firstLetter;
+            item.querySelector('.saved-account-username').textContent = acc.username;
+            item.addEventListener('click', async (e) => {
                 if (e.target.closest('.saved-account-remove-btn')) {
                     return;
                 }
 
                 if (this.usernameInput && this.passwordInput) {
                     this.usernameInput.value = acc.username;
-                    this.passwordInput.value = acc.password;
-
-                    // Trigger form submission
-                    const event = new Event('submit', { cancelable: true });
-                    this.loginForm.dispatchEvent(event);
+                    this.passwordInput.value = '';
+                    if (isAndroid() && await available(acc.username)) {
+                        if (this.usernameInput.value === acc.username) this.onSavedLogin?.(acc.username);
+                    } else {
+                        this.passwordInput.focus();
+                    }
                 }
             });
 
@@ -89,8 +92,13 @@ export class SavedAccountsController {
             `هل أنت متأكد من رغبتك في حذف الحساب "${username}" من هذا الجهاز؟`,
             'حذف',
             'إلغاء',
-            () => {
-                removeAccount(username);
+            async () => {
+                try {
+                    await removeAccount(username);
+                } catch {
+                    alert('تعذر حذف الحساب من التخزين الآمن. حاول مرة أخرى.');
+                    return;
+                }
                 new ScheduleService().removeStudentIdForAccount(username);
                 this.render();
             }

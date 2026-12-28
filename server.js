@@ -6,39 +6,90 @@ if (typeof global.File === 'undefined') {
 const express = require('express');
 const path = require('path');
 const crypto = require('crypto');
-const jwt = require('jsonwebtoken');
 
-const db = require('./src/db/database');
+const db = require('./src/db/database')();
 const umsClient = require('./src/services/umsClient');
 const gradesService = require('./src/services/gradesService');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const JWT_SECRET = 'super_secret_ums_key_123'; // In production, use environment variables
 
 // Middleware
+app.use((req, res, next) => {
+    const host = req.get('host');
+    if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host) ||
+        (req.get('origin') && req.get('origin') !== `http://${host}`) ||
+        (req.method === 'POST' && !req.is('application/json'))) {
+        return res.sendStatus(403);
+    }
+    res.set('X-Frame-Options', 'DENY');
+    if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+    next();
+});
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json());
 
-// --- JWT MIDDLEWARE ---
-const authenticateToken = (req, res, next) => {
-    const authHeader = req.headers['authorization'];
-    const token = authHeader && authHeader.split(' ')[1];
+// Loopback only. A pending login has no UMS cookies or access to the academic cache.
+const sessions = new Map();
+const pendingKey = crypto.generateKeySync('aes', { length: 256 });
+function encryptPending(username, password) {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', pendingKey, iv);
+    cipher.setAAD(Buffer.from(username));
+    const ciphertext = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+    return { iv, ciphertext, tag: cipher.getAuthTag() };
+}
+function decryptPending({ username, credential }) {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', pendingKey, credential.iv);
+    decipher.setAAD(Buffer.from(username));
+    decipher.setAuthTag(credential.tag);
+    const bytes = decipher.update(credential.ciphertext);
+    try {
+        decipher.final();
+        return bytes.toString('utf8');
+    } finally {
+        bytes.fill(0);
+    }
+}
 
-    if (!token) return res.status(401).json({ success: false, error: 'Access denied. No token provided.' });
-
-    jwt.verify(token, JWT_SECRET, (err, user) => {
-        if (err) return res.status(403).json({ success: false, error: 'Invalid or expired token.' });
-        req.user = user;
-        next();
-    });
+const cookieOptions = { httpOnly: true, sameSite: 'strict', path: '/api' };
+const sessionId = req => /(?:^|;\s*)sgp=([a-f0-9]{64})(?:;|$)/.exec(req.get('cookie') || '')?.[1];
+const currentSession = req => {
+    const session = sessions.get(sessionId(req));
+    if (session?.expires > Date.now()) return session;
+    sessions.delete(sessionId(req));
 };
+const replaceSession = (res, session) => {
+    const id = crypto.randomBytes(32).toString('hex');
+    const maxAge = (session.resetInfo ? 10 : 30) * 60_000;
+    sessions.delete(sessionId(res.req));
+    sessions.set(id, { ...session, expires: Date.now() + maxAge });
+    res.cookie('sgp', id, { ...cookieOptions, maxAge });
+};
+const startSession = (res, username, cookies, resetInfo = null) => {
+    if (!cookies) throw new Error('No UMS session');
+    replaceSession(res, { username, cookies, resetInfo });
+};
+setInterval(() => {
+    for (const [id, session] of sessions) if (session.expires <= Date.now()) sessions.delete(id);
+}, 60_000).unref();
 
-// In-memory session cookie store to preserve anti-forgery tokens across GET/POST requests
-const sessionCookiesMap = new Map();
-const inFlightLogins = new Map(); // username -> Promise<string>
-const pendingPasswordResets = new Map(); // resetSessionId -> { username, currentPassword, cookies, resetInfo, createdAt }
-const userResetSessionMap = new Map(); // username -> resetSessionId
+const authenticateToken = (req, res, next) => {
+    const user = currentSession(req);
+    if (!user?.cookies || user.resetInfo) return res.status(401).json({ success: false, error: 'Sign in again.' });
+    req.user = user;
+    next();
+};
+app.get('/api/session', authenticateToken, (req, res) => res.json({ username: req.user.username }));
+app.get('/api/pending-login', (req, res) => {
+    const session = currentSession(req);
+    if (!session?.pending) return res.status(401).json({ success: false });
+    res.json({ username: session.username, needsCorrection: !session.credential });
+});
+app.post('/api/logout', (req, res) => {
+    sessions.delete(sessionId(req));
+    res.clearCookie('sgp', cookieOptions).sendStatus(204);
+});
 
 const getUmsOfflineMessage = (lang = 'ar', reason = 'unreachable') => {
     const isAr = lang === 'ar';
@@ -71,37 +122,10 @@ app.get('/api/ums-status', async (req, res) => {
     }
 });
 
-const cleanupExpiredPasswordResets = () => {
-    const now = Date.now();
-    for (const [id, entry] of pendingPasswordResets.entries()) {
-        if (now - entry.createdAt > 30 * 60 * 1000) {
-            pendingPasswordResets.delete(id);
-            if (userResetSessionMap.get(entry.username) === id) {
-                userResetSessionMap.delete(entry.username);
-            }
-        }
-    }
-};
-
-const storePendingPasswordReset = ({ username, currentPassword, cookies, resetInfo }) => {
-    cleanupExpiredPasswordResets();
-    const existingId = userResetSessionMap.get(username);
-    const resetSessionId = existingId && pendingPasswordResets.has(existingId)
-        ? existingId
-        : crypto.randomBytes(24).toString('hex');
-
-    pendingPasswordResets.set(resetSessionId, {
-        username,
-        currentPassword: currentPassword || null,
-        cookies: cookies || '',
-        resetInfo: resetInfo || {},
-        createdAt: Date.now()
-    });
-    userResetSessionMap.set(username, resetSessionId);
-
+const getPasswordResetPayloadForUser = (res, { cookies, resetInfo }, username) => {
+    startSession(res, username, cookies, resetInfo || {});
     return {
         passwordResetRequired: true,
-        resetSessionId,
         resetInfo: {
             username,
             email: resetInfo?.email || '',
@@ -112,89 +136,63 @@ const storePendingPasswordReset = ({ username, currentPassword, cookies, resetIn
     };
 };
 
-const getPasswordResetPayloadForUser = (error, username) => {
-    const userRecord = db.prepare('SELECT password FROM users WHERE username = ?').get(username);
-    return storePendingPasswordReset({
-        username,
-        currentPassword: userRecord?.password || null,
-        cookies: error.cookies || '',
-        resetInfo: error.resetInfo || {}
+function beginPending(res, username, password, reason) {
+    replaceSession(res, { username, pending: true, credential: encryptPending(username, password) });
+    return res.json({
+        success: true, token: 'pending_session', username, offlineLogin: true,
+        pendingVerification: true, umsOffline: true, umsOfflineReason: reason || 'unreachable'
     });
-};
+}
 
-// --- AUTHENTICATION ENDPOINT ---
 app.post('/api/login', async (req, res) => {
-    const { username, password, allowOffline = true } = req.body || {};
+    const { username, password, allowOffline } = req.body || {};
     const trimmedUsername = typeof username === 'string' ? username.trim() : '';
 
-    if (!trimmedUsername || !password) {
+    if (!trimmedUsername || typeof password !== 'string' || !password) {
         return res.status(400).json({ success: false, error: 'Username and password are required.' });
     }
 
-    const completeOfflineLogin = (reason = 'unreachable') => {
-        const stmt = db.prepare(`
-            INSERT INTO users (username, password)
-            VALUES (?, ?)
-            ON CONFLICT(username) DO UPDATE SET password = excluded.password
-        `);
-        stmt.run(trimmedUsername, password);
-        sessionCookiesMap.delete(trimmedUsername);
-
-        const token = jwt.sign({ username: trimmedUsername }, JWT_SECRET, { expiresIn: '7d' });
-        return res.json({
-            success: true,
-            token,
-            username: trimmedUsername,
-            offlineLogin: true,
-            pendingVerification: true,
-            umsOffline: true,
-            umsOfflineReason: reason || 'unreachable'
-        });
-    };
-
-    if (allowOffline !== false && umsClient.isUmsKnownOffline()) {
-        const snap = umsClient.getUmsHealthSnapshot();
-        console.log(`Offline login granted immediately for ${trimmedUsername} (UMS known offline: ${snap.reason})`);
-        return completeOfflineLogin(snap.reason || 'unreachable');
+    if (allowOffline === true && umsClient.isUmsKnownOffline()) {
+        return beginPending(res, trimmedUsername, password, umsClient.getUmsHealthSnapshot().reason);
     }
+    return verifyLogin(req, res, trimmedUsername, password, allowOffline === true);
+});
 
+app.post('/api/pending-login', async (req, res) => {
+    const session = currentSession(req);
+    if (!session?.pending || !session.credential || session.username !== req.body?.username) {
+        return res.status(401).json({ success: false, credentialsChanged: true });
+    }
+    if (session.verifying) return res.status(409).json({ success: false });
+    session.verifying = true;
     try {
-        // Attempt live login with UMS to verify credentials
-        const initialCookies = await umsClient.loginToUMS(trimmedUsername, password);
-        sessionCookiesMap.set(trimmedUsername, { cookies: umsClient.mergeCookies(initialCookies, null), time: Date.now() });
+        return await verifyLogin(req, res, session.username, decryptPending(session), false);
+    } finally {
+        session.verifying = false;
+    }
+});
 
-        // If successful, upsert the credentials in SQLite
-        const stmt = db.prepare(`
-            INSERT INTO users (username, password) 
-            VALUES (?, ?)
-            ON CONFLICT(username) DO UPDATE SET password = excluded.password
-        `);
-        stmt.run(trimmedUsername, password);
-
-        // Generate JWT token
-        const token = jwt.sign({ username: trimmedUsername }, JWT_SECRET, { expiresIn: '7d' });
-
-        res.json({ success: true, token, username: trimmedUsername });
+async function verifyLogin(req, res, username, password, allowOffline) {
+    const previous = currentSession(req);
+    // Logout, session expiry or another login during the request invalidates this attempt.
+    const cancelled = () => previous && currentSession(req) !== previous;
+    try {
+        const initialCookies = await umsClient.loginToUMS(username, password);
+        if (cancelled()) return res.status(401).json({ success: false });
+        startSession(res, username, umsClient.mergeCookies(initialCookies, null));
+        res.json({ success: true, token: 'local_session', username });
     } catch (error) {
+        if (cancelled()) return res.status(401).json({ success: false });
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = storePendingPasswordReset({
-                username: trimmedUsername,
-                currentPassword: password,
-                cookies: error.cookies,
-                resetInfo: error.resetInfo
-            });
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             return res.status(200).json({
                 success: false,
                 ...payload,
                 error: 'يتطلب نظام UMS إعادة تعيين كلمة المرور قبل المتابعة.'
             });
         }
-        if (error.code === 'UMS_OFFLINE') {
-            if (allowOffline !== false) {
-                console.warn(`UMS offline during login for ${trimmedUsername} — granting offline login (${error.reason})`);
-                return completeOfflineLogin(error.reason);
-            }
-            console.warn('Login aborted (strict online verification) — UMS is offline:', error.reason);
+        if (error.code === 'UMS_OFFLINE' || error.code === 'UMS_SLOW_TIMEOUT') {
+            if (allowOffline) return beginPending(res, username, password, error.reason);
             return res.status(503).json({
                 success: false,
                 umsOffline: true,
@@ -203,67 +201,24 @@ app.post('/api/login', async (req, res) => {
             });
         }
         if (error.code === 'INVALID_CREDENTIALS') {
+            if (previous?.pending) delete previous.credential;
             return res.status(401).json({
                 success: false,
+                credentialsChanged: true,
                 error: error.message || 'اسم المستخدم أو كلمة المرور غير صحيحة.'
             });
         }
-        console.error('Login Error:', error.message);
         res.status(401).json({ success: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة، أو تعذر الاتصال بنظام UMS.' });
     }
-});
+}
 
 // --- PASSWORD RESET ENDPOINT ---
 app.post('/api/reset-password', async (req, res) => {
-    const { resetSessionId, newPassword, confirmPassword } = req.body || {};
+    const { newPassword, confirmPassword } = req.body || {};
 
     try {
-        cleanupExpiredPasswordResets();
-        let activeSessionId = resetSessionId || null;
-        let session = activeSessionId ? pendingPasswordResets.get(activeSessionId) : null;
-
-        // Allow already-logged-in users to recover or initiate reset session via JWT
-        if (!session) {
-            const authHeader = req.headers['authorization'];
-            const token = authHeader && authHeader.split(' ')[1];
-            if (token) {
-                try {
-                    const decoded = jwt.verify(token, JWT_SECRET);
-                    const username = decoded.username;
-                    const mappedId = userResetSessionMap.get(username);
-                    if (mappedId && pendingPasswordResets.has(mappedId)) {
-                        activeSessionId = mappedId;
-                        session = pendingPasswordResets.get(mappedId);
-                    } else {
-                        const userRecord = db.prepare('SELECT password FROM users WHERE username = ?').get(username);
-                        if (userRecord) {
-                            try {
-                                await umsClient.loginToUMS(username, userRecord.password);
-                                return res.status(400).json({
-                                    success: false,
-                                    error: 'لا يطلب نظام UMS إعادة تعيين كلمة المرور حالياً لهذا الحساب.'
-                                });
-                            } catch (loginErr) {
-                                if (loginErr.code === 'PASSWORD_RESET_REQUIRED') {
-                                    const stored = storePendingPasswordReset({
-                                        username,
-                                        currentPassword: userRecord.password,
-                                        cookies: loginErr.cookies,
-                                        resetInfo: loginErr.resetInfo
-                                    });
-                                    activeSessionId = stored.resetSessionId;
-                                    session = pendingPasswordResets.get(activeSessionId);
-                                }
-                            }
-                        }
-                    }
-                } catch (jwtErr) {
-                    // Ignore invalid JWT, handled below
-                }
-            }
-        }
-
-        if (!session) {
+        const session = currentSession(req);
+        if (!session?.resetInfo) {
             return res.status(401).json({
                 success: false,
                 error: 'انتهت جلسة إعادة تعيين كلمة المرور. يرجى تسجيل الدخول مرة أخرى.'
@@ -273,7 +228,6 @@ app.post('/api/reset-password', async (req, res) => {
         const result = await umsClient.submitPasswordReset({
             cookies: session.cookies,
             username: session.username,
-            currentPassword: session.currentPassword,
             email: session.resetInfo?.email || '',
             requestVerificationToken: session.resetInfo?.requestVerificationToken || '',
             newPassword,
@@ -281,28 +235,13 @@ app.post('/api/reset-password', async (req, res) => {
         });
 
         if (result.success) {
-            // Remove pending reset session
-            if (activeSessionId) pendingPasswordResets.delete(activeSessionId);
-            if (userResetSessionMap.get(session.username) === activeSessionId) {
-                userResetSessionMap.delete(session.username);
+            for (const [id, other] of sessions) {
+                if (other.username === session.username) sessions.delete(id);
             }
-
-            // Persist new password in SQLite and update active session cookies
-            db.prepare(`
-                INSERT INTO users (username, password)
-                VALUES (?, ?)
-                ON CONFLICT(username) DO UPDATE SET password = excluded.password
-            `).run(session.username, newPassword);
-
-            sessionCookiesMap.set(session.username, {
-                cookies: umsClient.mergeCookies(result.cookies, null),
-                time: Date.now()
-            });
-
-            const token = jwt.sign({ username: session.username }, JWT_SECRET, { expiresIn: '7d' });
+            startSession(res, session.username, umsClient.mergeCookies(result.cookies, null));
             return res.json({
                 success: true,
-                token,
+                token: 'local_session',
                 username: session.username
             });
         }
@@ -317,12 +256,10 @@ app.post('/api/reset-password', async (req, res) => {
                 studentName: result.resetInfo.studentName || session.resetInfo?.studentName || ''
             };
         }
-        session.createdAt = Date.now();
 
         return res.status(400).json({
             success: false,
             error: result.error || 'فشل تغيير كلمة المرور.',
-            resetSessionId: activeSessionId,
             resetInfo: {
                 username: session.username,
                 email: session.resetInfo?.email || '',
@@ -340,7 +277,6 @@ app.post('/api/reset-password', async (req, res) => {
                 error: error.message || getUmsOfflineMessage('ar', error.reason)
             });
         }
-        console.error('Reset Password Error:', error.message);
         return res.status(500).json({
             success: false,
             error: 'تعذر إتمام تغيير كلمة المرور. يرجى المحاولة مرة أخرى.'
@@ -371,39 +307,6 @@ const mergeCookieStrings = (oldCookies, setCookieHeader) => {
         parseCookieStr(setCookieHeader.split(';')[0]);
     }
     return Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
-};
-
-// Helper function to get valid cookies for a user (with concurrent login coalescing)
-const getValidCookies = async (username, forceRelogin = false) => {
-    const cached = sessionCookiesMap.get(username);
-    if (!forceRelogin && cached && (Date.now() - cached.time < 15 * 60 * 1000)) {
-        return cached.cookies;
-    }
-
-    if (!forceRelogin && inFlightLogins.has(username)) {
-        return inFlightLogins.get(username);
-    }
-
-    const userRecord = db.prepare('SELECT password FROM users WHERE username = ?').get(username);
-    if (!userRecord) {
-        throw new Error('User credentials not found. Please log in again.');
-    }
-
-    const loginPromise = (async () => {
-        try {
-            const rawCookies = await umsClient.loginToUMS(username, userRecord.password);
-            const cleanCookies = mergeCookieStrings(rawCookies, null);
-            sessionCookiesMap.set(username, { cookies: cleanCookies, time: Date.now() });
-            return cleanCookies;
-        } finally {
-            if (inFlightLogins.get(username) === loginPromise) {
-                inFlightLogins.delete(username);
-            }
-        }
-    })();
-
-    inFlightLogins.set(username, loginPromise);
-    return loginPromise;
 };
 
 const respondUmsOfflineWithCache = (res, cacheRecord, isMeaningfulFn, lang = 'ar', reason = 'unreachable') => {
@@ -524,7 +427,7 @@ const safeUpsertAcademicYearsCache = (cacheKey, freshData, existingRecord) => {
 };
 
 const buildCredentialsChangedResponse = (res, username, cacheRecord, isMeaningfulFn) => {
-    sessionCookiesMap.delete(username);
+    sessions.delete(sessionId(res.req));
     const payload = {
         credentialsChanged: true,
         username
@@ -589,7 +492,7 @@ app.get('/api/academic-years', authenticateToken, async (req, res) => {
         }
 
         console.log(`Cache miss for academic years for ${cacheKey}. Fetching from UMS...`);
-        const cookies = await getValidCookies(username);
+        const cookies = req.user.cookies;
         const culturedCookies = getCulturedCookies(cookies, lang);
         const yearsData = await gradesService.fetchAcademicYears(culturedCookies);
 
@@ -597,7 +500,7 @@ app.get('/api/academic-years', authenticateToken, async (req, res) => {
         res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = getPasswordResetPayloadForUser(error, username);
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             const parsed = safeParseJson(cacheRecord?.data);
             if (isMeaningfulAcademicYears(parsed)) {
                 return res.json({ success: true, data: parsed, cached: true, ...payload });
@@ -662,7 +565,7 @@ app.get('/api/grades/year-work', authenticateToken, async (req, res) => {
         }
 
         console.log(`Cache miss for ${cacheKey}. Scraping from UMS...`);
-        const cookies = await getValidCookies(username);
+        const cookies = req.user.cookies;
         const culturedCookies = getCulturedCookies(cookies, lang);
         const gradesData = await gradesService.fetchYearWorkGrades(culturedCookies, req.query.yearId);
 
@@ -684,7 +587,7 @@ app.get('/api/grades/year-work', authenticateToken, async (req, res) => {
         res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = getPasswordResetPayloadForUser(error, username);
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
             if (!cacheRecord && lang === 'ar') {
                 cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
@@ -788,7 +691,7 @@ app.get('/api/grades/gpa', authenticateToken, async (req, res) => {
         }
 
         console.log(`Cache miss for ${cacheKey}. Scraping from UMS...`);
-        const cookies = await getValidCookies(username);
+        const cookies = req.user.cookies;
         const culturedCookies = getCulturedCookies(cookies, lang);
         const gpaData = await gradesService.fetchGPA(culturedCookies);
 
@@ -810,7 +713,7 @@ app.get('/api/grades/gpa', authenticateToken, async (req, res) => {
         res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = getPasswordResetPayloadForUser(error, username);
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             let cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(cacheKey);
             if (!cacheRecord && lang === 'ar') {
                 cacheRecord = db.prepare('SELECT data, updated_at FROM cache WHERE cache_key = ?').get(oldCacheKey);
@@ -898,7 +801,7 @@ app.get('/api/grades/current-courses', authenticateToken, async (req, res) => {
         }
 
         console.log(`Cache miss for ${cacheKey}. Scraping from UMS...`);
-        const cookies = await getValidCookies(username);
+        const cookies = req.user.cookies;
         const culturedCookies = getCulturedCookies(cookies, lang);
         const coursesData = await gradesService.fetchCurrentCourses(culturedCookies);
 
@@ -906,7 +809,7 @@ app.get('/api/grades/current-courses', authenticateToken, async (req, res) => {
         res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = getPasswordResetPayloadForUser(error, username);
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             const parsed = safeParseJson(cacheRecord?.data);
             if (isMeaningfulCourses(parsed)) {
                 return res.json({ success: true, data: { ...parsed, ...payload }, cached: true, updatedAt: cacheRecord.updated_at, ...payload });
@@ -957,7 +860,7 @@ app.get('/api/grades/my-account', authenticateToken, async (req, res) => {
             return respondUmsOfflineWithCache(res, cacheRecord, isMeaningfulMyAccount, lang, snap.reason || 'unreachable');
         }
 
-        const cookies = await getValidCookies(username);
+        const cookies = req.user.cookies;
         const culturedCookies = getCulturedCookies(cookies, lang);
         const accountData = await gradesService.fetchMyAccountInfo(culturedCookies);
 
@@ -965,7 +868,7 @@ app.get('/api/grades/my-account', authenticateToken, async (req, res) => {
         res.json({ success: true, data: saved.data, cached: saved.cached, changed: saved.changed, updatedAt: saved.updatedAt });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = getPasswordResetPayloadForUser(error, username);
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             const parsed = safeParseJson(cacheRecord?.data);
             if (isMeaningfulMyAccount(parsed)) {
                 return res.json({ success: true, data: { ...parsed, ...payload }, cached: true, updatedAt: cacheRecord.updated_at, ...payload });
@@ -998,13 +901,13 @@ app.get('/api/questionnaires', authenticateToken, async (req, res) => {
     const lang = req.headers['x-culture'] || 'ar';
 
     try {
-        const cookies = await getValidCookies(username);
+        const cookies = req.user.cookies;
         const culturedCookies = getCulturedCookies(cookies, lang);
         const data = await gradesService.fetchQuestionnaires(culturedCookies);
         res.json({ success: true, data, updatedAt: new Date().toISOString() });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = getPasswordResetPayloadForUser(error, username);
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             return res.status(428).json({
                 success: false,
                 ...payload,
@@ -1037,17 +940,17 @@ app.get('/api/questionnaires/form', authenticateToken, async (req, res) => {
     }
 
     try {
-        const cookies = await getValidCookies(username);
+        const cookies = req.user.cookies;
         const culturedCookies = getCulturedCookies(cookies, lang);
         const { form, setCookieHeader } = await gradesService.fetchQuestionnaireForm(culturedCookies, urlOrId);
         if (setCookieHeader) {
             const merged = mergeCookieStrings(cookies, setCookieHeader);
-            sessionCookiesMap.set(username, { cookies: merged, time: Date.now() });
+            req.user.cookies = merged;
         }
         res.json({ success: true, data: form, updatedAt: new Date().toISOString() });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = getPasswordResetPayloadForUser(error, username);
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             return res.status(428).json({
                 success: false,
                 ...payload,
@@ -1075,7 +978,7 @@ app.post('/api/questionnaires/submit', authenticateToken, async (req, res) => {
     const lang = req.headers['x-culture'] || 'ar';
 
     try {
-        const cookies = await getValidCookies(username);
+        const cookies = req.user.cookies;
         const culturedCookies = getCulturedCookies(cookies, lang);
         const result = await gradesService.submitQuestionnaire(culturedCookies, req.body);
 
@@ -1089,7 +992,7 @@ app.post('/api/questionnaires/submit', authenticateToken, async (req, res) => {
         });
     } catch (error) {
         if (error.code === 'PASSWORD_RESET_REQUIRED') {
-            const payload = getPasswordResetPayloadForUser(error, username);
+            const payload = getPasswordResetPayloadForUser(res, error, username);
             return res.status(428).json({
                 success: false,
                 ...payload,
@@ -1122,6 +1025,7 @@ app.get('/api/version', (req, res) => {
     }
 });
 
-app.listen(PORT, () => {
+module.exports = app;
+if (require.main === module) app.listen(PORT, '127.0.0.1', () => {
     console.log(`Server is running on http://localhost:${PORT}`);
 });

@@ -1,12 +1,14 @@
-import { checkUmsStatus, fetchAcademicYears, fetchYearWorkGrades, fetchGPA, fetchCurrentCourses, fetchMyAccountInfo } from '../api.js';
+import { loginAPI, checkUmsStatus, fetchAcademicYears, fetchYearWorkGrades, fetchGPA, fetchCurrentCourses, fetchMyAccountInfo } from '../api.js';
+import { SAVED_LOGIN } from '../services/CredentialService.js';
 import {
     setToken,
     saveAccount,
     removeAccount,
     getSavedAccounts,
-    isAuthenticated,
+    hasSession,
     isPendingUmsVerification,
-    clearPendingUmsVerification
+    getPendingUmsVerification,
+    requireCredentialCorrection
 } from '../auth.js';
 import { appState } from '../services/AppState.js';
 import { renderYearWorkGrades, renderSummerBreak } from '../components/YearWorkRenderer.js';
@@ -85,11 +87,11 @@ export class DashboardController {
     }
 
     startUmsRecoveryWatcher() {
-        if (this.umsRecoveryTimer || !isAuthenticated()) return;
+        if (this.umsRecoveryTimer || !hasSession()) return;
         // Gently probe every 30s while app is visible and UMS is offline
         this.umsRecoveryTimer = setInterval(() => {
             if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-            if (!this.umsOffline || !isAuthenticated()) {
+            if (!this.umsOffline || !hasSession()) {
                 this.stopUmsRecoveryWatcher();
                 return;
             }
@@ -105,14 +107,15 @@ export class DashboardController {
     }
 
     async _checkUmsRecoverySilently() {
-        if (!this.umsOffline || this.isRecheckingUms || this.isAutoRecovering || !isAuthenticated()) return;
+        if (!this.umsOffline || this.isRecheckingUms || this.isAutoRecovering || !hasSession()) return;
+        if (this.pendingCredentialsChanged || this.pendingPasswordReset) return;
         const now = Date.now();
         if (now - this.lastSilentRecoveryCheckAt < 15000) return;
         this.lastSilentRecoveryCheckAt = now;
 
         try {
             const status = await checkUmsStatus(true);
-            if (!isAuthenticated()) return;
+            if (!hasSession()) return;
             if (status && status.online) {
                 await this._handleUmsCameBackOnline(status, { silentTrigger: true });
             } else if (status) {
@@ -130,16 +133,37 @@ export class DashboardController {
      * Automatically signs in with stored credentials and loads/updates data without disrupting Schedule/Settings.
      */
     async _handleUmsCameBackOnline(status, { silentTrigger = false } = {}) {
-        if (this.isAutoRecovering) return;
+        if (this.isAutoRecovering || !hasSession()) return;
         this.isAutoRecovering = true;
 
         try {
             const wasPendingVerification = isPendingUmsVerification();
+            if (wasPendingVerification) {
+                // Reachability and academic cache hits are never proof of authentication.
+                const pending = getPendingUmsVerification();
+                if (!pending?.username) return;
+                if (this.pendingPasswordReset) return this.openPasswordResetModal();
+                if (pending.needsCorrection) return this.handleCredentialsChanged(pending, true);
+                const result = await loginAPI(pending.username, SAVED_LOGIN, { allowOffline: false });
+                if (!hasSession()) return;
+                if (!result.success) {
+                    if (result.passwordResetRequired) {
+                        this.handlePasswordResetRequired(result);
+                    } else if (result.credentialsChanged) {
+                        requireCredentialCorrection();
+                        this.handleCredentialsChanged(pending);
+                    } else {
+                        this.setUmsOfflineState(true, result.umsOfflineReason || 'unreachable');
+                    }
+                    return;
+                }
+                saveAccount(pending.username);
+            }
             this.setUmsOfflineState(false);
 
             this.showToast(
                 wasPendingVerification
-                    ? 'عاد نظام UMS للعمل! جاري تسجيل الدخول ومزامنة بياناتك تلقائياً...'
+                    ? 'تم التحقق من حساب UMS. جاري مزامنة البيانات...'
                     : (status?.slow
                         ? 'عاد نظام UMS للعمل (الاستجابة بطيئة) — جاري تحديث البيانات...'
                         : 'عاد نظام UMS للعمل! جاري تحديث البيانات...'),
@@ -162,11 +186,9 @@ export class DashboardController {
 
             // Otherwise sync in background (or in-place for active UMS tab) without yanking user off Schedule/Settings!
             const selectedYear = this.yearSelect ? this.yearSelect.value : '';
-            let anyLiveSuccess = false;
-
             await this.loadAcademicYears(true).catch(() => {});
 
-            const results = await Promise.allSettled([
+            await Promise.allSettled([
                 this.loadYearWorkGrades(selectedYear, true),
                 this.loadGPA(true),
                 (async () => {
@@ -175,7 +197,6 @@ export class DashboardController {
                     if (data.success && !data.fallback && !data.umsOffline) {
                         appState.cachedCurrentCourses = data.data;
                         appState.currentCoursesCacheTime = data.updatedAt;
-                        anyLiveSuccess = true;
                     } else if (data.passwordResetRequired) {
                         this.handlePasswordResetRequired(data);
                     } else if (data.credentialsChanged) {
@@ -183,10 +204,6 @@ export class DashboardController {
                     }
                 })()
             ]);
-
-            if (results[0].status === 'fulfilled' || results[1].status === 'fulfilled') {
-                anyLiveSuccess = true;
-            }
 
             if (this.activeTabId === 'predictor-tab') {
                 await this.loadPredictorData(true).catch(() => {});
@@ -206,12 +223,6 @@ export class DashboardController {
             this.checkAndUnlockSearch();
 
             if (!this.umsOffline && !this.pendingCredentialsChanged && !this.pendingPasswordReset) {
-                if (anyLiveSuccess) {
-                    clearPendingUmsVerification();
-                    if (wasPendingVerification) {
-                        this.showToast('تم تسجيل الدخول إلى UMS وجلب درجاتك بنجاح!', 'success', 4000);
-                    }
-                }
                 if (appState.cachedAcademicYears) {
                     this.backgroundPrefetchRemainingYears();
                 }
@@ -267,13 +278,16 @@ export class DashboardController {
     syncUmsOfflineUI() {
         const isDeviceOffline = this.umsOfflineReason === 'device_offline';
         const pendingVerify = isPendingUmsVerification();
+        const correction = pendingVerify && (this.pendingCredentialsChanged || this.pendingPasswordReset);
+        document.getElementById('search-nav-btn')?.classList.toggle('hidden', pendingVerify);
 
         if (this.navUmsOfflinePill) {
             this.navUmsOfflinePill.classList.toggle('hidden', !this.umsOffline);
             if (this.navUmsOfflinePillText) {
-                this.navUmsOfflinePillText.textContent = isDeviceOffline ? 'لا يوجد إنترنت' : 'UMS متوقف';
+                this.navUmsOfflinePillText.textContent = correction ? 'مراجعة الحساب' :
+                    pendingVerify ? 'بانتظار التحقق' : isDeviceOffline ? 'لا يوجد إنترنت' : 'UMS متوقف';
             }
-            this.navUmsOfflinePill.title = isDeviceOffline
+            this.navUmsOfflinePill.title = correction ? 'اضغط لمراجعة بيانات الدخول' : isDeviceOffline
                 ? 'لا يوجد اتصال بالإنترنت — اضغط لإعادة الفحص'
                 : 'نظام UMS الرسمي متوقف حالياً — اضغط لإعادة الفحص';
         }
@@ -389,6 +403,8 @@ export class DashboardController {
     }
 
     async recheckUmsStatus() {
+        if (isPendingUmsVerification() && this.pendingPasswordReset) return this.openPasswordResetModal();
+        if (isPendingUmsVerification() && this.pendingCredentialsChanged) return this.openUpdateCredentialsModal();
         if (this.isRecheckingUms) return;
         this.isRecheckingUms = true;
 
@@ -528,18 +544,17 @@ export class DashboardController {
             subtitle: wasPendingVerification
                 ? 'تعذر تسجيل الدخول في نظام <strong>UMS</strong> بالبيانات التي أدخلتها أثناء توقف الموقع. يرجى مراجعة اسم المستخدم وكلمة المرور لإكمال المزامنة وعرض درجاتك.'
                 : null,
-            onSuccess: async ({ token, username: resolvedUser, previousUsername, password }) => {
+            onSuccess: async ({ token, username: resolvedUser, previousUsername }) => {
                 if (token) setToken(token);
-                if (previousUsername && resolvedUser && previousUsername !== resolvedUser) {
-                    removeAccount(previousUsername);
+                if (!wasPendingVerification && previousUsername && resolvedUser && previousUsername !== resolvedUser) {
+                    await removeAccount(previousUsername);
                     if (this.scheduleController?.scheduleService) {
                         this.scheduleController.scheduleService.migrateStudentIdAccount(previousUsername, resolvedUser);
                     }
                 }
-                if (resolvedUser && password) {
-                    saveAccount(resolvedUser, password);
+                if (resolvedUser) {
+                    saveAccount(resolvedUser);
                 }
-                clearPendingUmsVerification();
                 this.pendingCredentialsChanged = null;
                 this.credentialsChangedPrompted = false;
                 await this._handleAuthRecovered();
@@ -554,24 +569,6 @@ export class DashboardController {
 
     openUpdateCredentialsModal() {
         this.handleCredentialsChanged(this.pendingCredentialsChanged || {}, true);
-    }
-
-    _resolveCurrentPassword(username) {
-        try {
-            const rawCreds = localStorage.getItem('ums_credentials');
-            if (rawCreds) {
-                const parsed = JSON.parse(rawCreds);
-                if (parsed?.password && (!username || !parsed.username || parsed.username === username)) {
-                    return parsed.password;
-                }
-            }
-        } catch (e) {}
-
-        if (username) {
-            const saved = getSavedAccounts().find((acc) => acc.username === username);
-            if (saved?.password) return saved.password;
-        }
-        return null;
     }
 
     handlePasswordResetRequired(payload = {}, forceOpen = false) {
@@ -593,21 +590,18 @@ export class DashboardController {
 
         this.passwordResetPrompted = true;
         const username = this.pendingPasswordReset.resetInfo?.username || '';
-        const currentPassword = this._resolveCurrentPassword(username);
 
         this.passwordResetController.open({
             resetSessionId: this.pendingPasswordReset.resetSessionId,
             resetInfo: this.pendingPasswordReset.resetInfo,
             username,
-            currentPassword,
             mode: 'dashboard',
-            onSuccess: async ({ token, username: resolvedUser, newPassword }) => {
+            onSuccess: async ({ token, username: resolvedUser }) => {
                 if (token) setToken(token);
                 const finalUser = resolvedUser || username;
-                if (finalUser && newPassword) {
-                    saveAccount(finalUser, newPassword);
+                if (finalUser) {
+                    saveAccount(finalUser);
                 }
-                clearPendingUmsVerification();
                 this.pendingPasswordReset = null;
                 this.passwordResetPrompted = false;
                 await this._handlePasswordResetCompleted();
@@ -628,6 +622,7 @@ export class DashboardController {
      * WITHOUT clearing existing cached data first (diff-only updates).
      */
     async _handleAuthRecovered() {
+        this.setUmsOfflineState(false);
         clearBlockBanner('grades-container');
         clearBlockBanner('gpa-container');
         clearBlockBanner('predictor-container');
@@ -727,19 +722,20 @@ export class DashboardController {
         }
 
         window.addEventListener('offline', () => {
-            if (isAuthenticated()) {
+            if (hasSession()) {
                 this.setUmsOfflineState(true, 'device_offline');
             }
         });
 
         window.addEventListener('online', () => {
-            if (this.umsOffline && isAuthenticated()) {
+            if (this.umsOffline && hasSession()) {
+                this.lastSilentRecoveryCheckAt = 0;
                 this._checkUmsRecoverySilently();
             }
         });
 
         document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible' && this.umsOffline && isAuthenticated()) {
+            if (document.visibilityState === 'visible' && this.umsOffline && hasSession()) {
                 this._checkUmsRecoverySilently();
             }
         });
@@ -814,6 +810,7 @@ export class DashboardController {
      * Resets dashboard HTML elements and clears navigation cache display.
      */
     resetUI() {
+        this.lastSilentRecoveryCheckAt = 0;
         this.yearWorkFetchPromises.clear();
         this.pendingPasswordReset = null;
         this.passwordResetPrompted = false;
@@ -830,6 +827,11 @@ export class DashboardController {
         const gpaContainer = document.getElementById('gpa-container');
         if (gradesContainer) gradesContainer.innerHTML = '';
         if (gpaContainer) gpaContainer.innerHTML = '';
+        for (const id of ['predictor-container', 'analytics-container']) {
+            const container = document.getElementById(id);
+            if (container) container.replaceChildren();
+        }
+        this.searchController?.clearSearch();
         if (this.yearSelect) {
             this.yearSelect.innerHTML = '<option value="">جاري التحميل...</option>';
             this.yearSelect.disabled = true;
@@ -896,6 +898,21 @@ export class DashboardController {
      */
     async initializeDashboard(authMeta = {}) {
         const isOfflineLogin = Boolean(authMeta && authMeta.offlineLogin);
+        if (isPendingUmsVerification()) {
+            this.isInitialLoading = false;
+            this.hideLoader();
+            this.setUmsOfflineState(true, authMeta.umsOfflineReason || 'unreachable');
+            const schedule = this.switchTab('schedule-tab');
+            const pending = getPendingUmsVerification();
+            if (pending?.needsCorrection) {
+                this.handleCredentialsChanged(pending);
+            } else if (!isOfflineLogin) {
+                void this._checkUmsRecoverySilently();
+            } else {
+                this.showToast('تم حفظ بيانات الدخول مشفّرة. ستتاح الدرجات بعد التحقق تلقائياً من حساب UMS.', 'info', 5000);
+            }
+            return schedule;
+        }
         this.isInitialLoading = true;
         this.yearWorkSummerBreak = false;
 
@@ -1052,14 +1069,8 @@ export class DashboardController {
 
             this.checkAndUnlockSearch();
 
-            // First-time user signing in while UMS is offline with zero cached grades:
-            // open Schedule directly so they can immediately use UMS-independent features!
-            if (isOfflineLogin && task2Failed && task3Failed) {
-                this.showToast(
-                    'تم حفظ بياناتك — يمكنك استخدام الجدول الآن وسيتم تسجيل دخولك في UMS تلقائياً فور عودته',
-                    'warning',
-                    5000
-                );
+            // Restarts during long outages should also open Schedule if there are no grades.
+            if (task2Failed && task3Failed) {
                 await this.switchTab('schedule-tab');
                 return;
             }
@@ -1067,12 +1078,6 @@ export class DashboardController {
             if (this.yearWorkTab) this.yearWorkTab.classList.remove('hidden');
             this.syncUmsOfflineUI();
             return;
-        }
-
-        // If we had pending offline verification and UMS just verified us cleanly, clear the flag!
-        if (isPendingUmsVerification() && (!task2Failed || !task3Failed) && !this.pendingCredentialsChanged && !this.pendingPasswordReset) {
-            clearPendingUmsVerification();
-            this.showToast('تم تسجيل الدخول إلى UMS ومزامنة بياناتك بنجاح!', 'success', 3500);
         }
 
         // If both critical tasks (year work + GPA) failed for non-offline reasons, show error
@@ -2213,6 +2218,19 @@ export class DashboardController {
             this.appWebVersionSpan.textContent = appState.CURRENT_APP_VERSION;
         }
 
+        if (this.updaterService.native) {
+            const info = await this.updaterService.versionInfo().catch(() => null);
+            if (info && this.appWebVersionSpan) {
+                this.appWebVersionSpan.textContent = `${info.version} (${info.build})`;
+                const details = document.getElementById('web-release-info');
+                if (details) {
+                    const name = info.bundle === 'builtin' ? 'المدمجة' : info.bundle;
+                    details.textContent = `نسخة الواجهة: ${name} · الإعدادات: ${info.revision}`;
+                    details.classList.remove('hidden');
+                }
+            }
+            return;
+        }
         if (this.fetchedVersion) return;
         try {
             const response = await fetch('/api/version');
@@ -2232,6 +2250,12 @@ export class DashboardController {
      * Toggles dashboard active visual tab layouts.
      */
     async switchTab(targetId) {
+        if (isPendingUmsVerification() && this._isUmsDependentTab(targetId)) {
+            if (this.pendingPasswordReset) return this.openPasswordResetModal();
+            if (this.pendingCredentialsChanged) return this.openUpdateCredentialsModal();
+            this.showToast('ستتاح الدرجات والتحليلات بعد التحقق من حساب UMS. يمكنك استخدام الجدول والإعدادات الآن.', 'info');
+            return;
+        }
         this.activeTabId = targetId;
         const isGradesHub = targetId === 'year-work-tab' || targetId === 'gpa-tab';
         const isInsightsHub = targetId === 'predictor-tab' || targetId === 'analytics-tab';

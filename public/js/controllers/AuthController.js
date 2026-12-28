@@ -1,11 +1,12 @@
-import { loginAPI, checkUmsStatus } from '../api.js';
+import { loginAPI, checkUmsStatus, endSession } from '../api.js';
+import { SAVED_LOGIN, isAndroid, vault } from '../services/CredentialService.js';
 import {
     setToken,
     removeToken,
-    isAuthenticated,
+    hasSession,
     saveAccount,
-    setPendingUmsVerification,
-    clearPendingUmsVerification
+    isPendingUmsVerification,
+    getPendingUmsVerification
 } from '../auth.js';
 import { appState } from '../services/AppState.js';
 import { Dialog } from '../utils/Dialog.js';
@@ -17,6 +18,9 @@ import { Dialog } from '../utils/Dialog.js';
 export class AuthController {
     constructor(savedAccountsController, onAuthSuccess, onLogout, passwordResetController = null) {
         this.savedAccountsController = savedAccountsController;
+        if (savedAccountsController) {
+            savedAccountsController.onSavedLogin = username => this.login(null, username);
+        }
         this.onAuthSuccess = onAuthSuccess;
         this.onLogout = onLogout;
         this.passwordResetController = passwordResetController;
@@ -52,9 +56,11 @@ export class AuthController {
                         : 'نظام UMS الرسمي متوقف حالياً';
                 }
                 if (this.loginOfflineNoticeDesc) {
-                    this.loginOfflineNoticeDesc.textContent = isDeviceOffline
-                        ? 'يمكنك تسجيل الدخول الآن لاستخدام البيانات المحفوظة، وسيتم تسجيل دخولك في UMS تلقائياً فور عودة الاتصال.'
-                        : 'يمكنك تسجيل الدخول الآن لاستخدام الجدول والمواعيد وباقي المميزات. سيتم حفظ بياناتك وتسجيل دخولك في UMS تلقائياً فور عودته للعمل.';
+                    this.loginOfflineNoticeDesc.textContent = status.reason === 'local_server_error'
+                        ? 'تعذّر الاتصال بالخادم المحلي. تأكد من تشغيل التطبيق ثم أعد المحاولة.'
+                        : isAndroid()
+                            ? 'يمكنك فتح الجدول والإعدادات الآن. سنحفظ بيانات الدخول مشفّرة على جهازك ونتحقق منها تلقائياً عند عودة الاتصال بنظام UMS. يتطلب تحميل جدول جديد اتصالاً بالإنترنت.'
+                            : 'أدخل بياناتك لفتح الجدول والإعدادات الآن. سنحتفظ بكلمة المرور مشفّرة في الذاكرة لمدة تصل إلى ٣٠ دقيقة ونتحقق منها تلقائياً عند عودة UMS. يتطلب تحميل جدول جديد اتصالاً بالإنترنت.';
                 }
                 this.loginOfflineNotice.classList.remove('hidden');
             } else {
@@ -106,7 +112,7 @@ export class AuthController {
      * Checks initial page authorization credentials status.
      */
     checkAuthStatus() {
-        if (isAuthenticated()) {
+        if (hasSession()) {
             this.showDashboard();
             if (this.onAuthSuccess) this.onAuthSuccess();
         } else {
@@ -117,15 +123,16 @@ export class AuthController {
     /**
      * Performs async authentication API validation.
      */
-    async login(e) {
-        e.preventDefault();
+    async login(e, savedUsername = null) {
+        e?.preventDefault();
+        if (this.loginBtn?.disabled) return;
 
         const usernameInput = document.getElementById('username');
         const passwordInput = document.getElementById('password');
         if (!usernameInput || !passwordInput) return;
 
         const username = usernameInput.value.trim();
-        const password = passwordInput.value;
+        const password = savedUsername === username ? SAVED_LOGIN : passwordInput.value;
 
         if (!username || !password) {
             this.showLoginError('يرجى إدخال اسم المستخدم وكلمة المرور.', false);
@@ -143,12 +150,8 @@ export class AuthController {
             if (data.success) {
                 const resolvedUsername = data.username || username;
                 setToken(data.token);
-                saveAccount(resolvedUsername, password);
-                if (data.offlineLogin || data.pendingVerification) {
-                    setPendingUmsVerification(resolvedUsername);
-                } else {
-                    clearPendingUmsVerification();
-                }
+                passwordInput.value = '';
+                if (!data.pendingVerification) saveAccount(resolvedUsername);
                 this.showDashboard();
                 if (this.onAuthSuccess) {
                     this.onAuthSuccess({
@@ -162,16 +165,15 @@ export class AuthController {
                     resetSessionId: data.resetSessionId || null,
                     resetInfo: data.resetInfo || {},
                     username,
-                    currentPassword: password,
+                    currentPassword: typeof password === 'string' ? password : null,
                     mode: 'login',
-                    onSuccess: ({ token, username: resolvedUser, newPassword }) => {
+                    onSuccess: ({ token, username: resolvedUser }) => {
                         if (token) setToken(token);
                         const finalUser = resolvedUser || username;
-                        if (finalUser && newPassword) {
-                            saveAccount(finalUser, newPassword);
-                            if (passwordInput) passwordInput.value = newPassword;
+                        if (finalUser) {
+                            saveAccount(finalUser);
+                            passwordInput.value = '';
                         }
-                        clearPendingUmsVerification();
                         if (this.savedAccountsController) this.savedAccountsController.render();
                         this.showDashboard();
                         if (this.onAuthSuccess) this.onAuthSuccess();
@@ -188,6 +190,7 @@ export class AuthController {
         } catch (err) {
             this.showLoginError('تعذر الاتصال بالخادم. الرجاء المحاولة لاحقاً.', false);
         } finally {
+            passwordInput.value = '';
             if (this.btnText) this.btnText.classList.remove('hidden');
             if (this.btnLoader) this.btnLoader.classList.add('hidden');
             if (this.loginBtn) this.loginBtn.disabled = false;
@@ -198,7 +201,14 @@ export class AuthController {
      * Clears all session keys, local state maps, and returns to login card.
      */
     performLogout() {
+        const provisional = isPendingUmsVerification() && getPendingUmsVerification();
+        endSession();
         removeToken();
+        if (isAndroid() && provisional?.username && !provisional.saved) {
+            vault().forget({ username: provisional.username }).catch(() => {
+                alert('تعذر حذف بيانات الدخول المؤقتة من الجهاز.');
+            });
+        }
         this.showLogin();
 
         // Clear application global cache memory

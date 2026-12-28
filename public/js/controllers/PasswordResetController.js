@@ -154,6 +154,9 @@ export class PasswordResetController {
 
     close(userDismissed = false) {
         if (!this.modal) return;
+        this.currentPassword = null;
+        if (this.newPasswordInput) this.newPasswordInput.value = '';
+        if (this.confirmPasswordInput) this.confirmPasswordInput.value = '';
         this.modal.classList.add('hidden');
         this.isOpen = false;
         this.isSubmitting = false;
@@ -327,8 +330,7 @@ export class PasswordResetController {
                     if (typeof onSuccessCb === 'function') {
                         onSuccessCb({
                             token: result.token,
-                            username: finalUsername,
-                            newPassword
+                            username: finalUsername
                         });
                     }
                 }, 1400);

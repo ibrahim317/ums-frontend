@@ -1,10 +1,36 @@
 apply plugin: 'com.android.application'
 
+def origin = System.getenv('SGP_UPDATE_ORIGIN') ?: ''
+def keyPath = System.getenv('SGP_UPDATE_PUBLIC_KEY') ?: ''
+def channel = System.getenv('SGP_UPDATE_CHANNEL') ?: 'pilot'
+def usePilotDefaults = origin.isEmpty() && keyPath.isEmpty() && channel == 'pilot'
+if (usePilotDefaults) {
+    origin = 'https://ums-updates.iaboelsoud.com'
+    keyPath = 'pilot-public.der'
+}
+if (!(channel in ['pilot', 'production']) || (origin.isEmpty() != keyPath.isEmpty()) ||
+        (origin && !(origin ==~ /https:\/\/[a-zA-Z0-9.-]+(:[0-9]+)?|http:\/\/127\.0\.0\.1:[0-9]+/))) {
+    throw new GradleException('Supply a valid update origin, public key file and channel together.')
+}
+def publicKey = ''
+if (keyPath) {
+    def spec = new java.security.spec.X509EncodedKeySpec(file(keyPath).bytes)
+    def key = java.security.KeyFactory.getInstance('RSA').generatePublic(spec)
+    if (key.modulus.bitLength() < 3072) throw new GradleException('Invalid update public key')
+    if (channel == 'production' && Arrays.equals(key.encoded, file('pilot-public.der').bytes)) {
+        throw new GradleException('Production must use a separate signing key.')
+    }
+    if (channel == 'production' && !Arrays.equals(key.encoded, file('production-public.der').bytes)) {
+        throw new GradleException('Unexpected production web signing identity.')
+    }
+    publicKey = key.encoded.encodeBase64().toString()
+}
 def signingPath = System.getenv('SGP_ANDROID_KEYSTORE')
 
 android {
     namespace = "com.ums.studentportal"
     compileSdk = rootProject.ext.compileSdkVersion
+    buildFeatures { buildConfig true }
     signingConfigs {
         release {
             if (signingPath) {
@@ -19,8 +45,12 @@ android {
         applicationId "com.ums.studentportal"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 21
-        versionName "2.1.1"
+        // The old pilot bundles store raw passwords. Never run them on this APK.
+        versionCode 23
+        versionName "2.2.0"
+        buildConfigField 'String', 'UPDATE_ORIGIN', "\"${origin}\""
+        buildConfigField 'String', 'UPDATE_CHANNEL', "\"${channel}\""
+        buildConfigField 'String', 'UPDATE_KEY', "\"${publicKey}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -29,10 +59,21 @@ android {
         }
     }
     buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+        }
         release {
             if (signingPath) signingConfig signingConfigs.release
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach {
+    doFirst {
+        if (channel != 'production' || origin != 'https://ums-updates.iaboelsoud.com' || !publicKey || !signingPath) {
+            throw new GradleException('Release requires the production channel, HTTPS feed and external APK signing. See BUILD.md.')
         }
     }
 }

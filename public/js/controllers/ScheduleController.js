@@ -19,6 +19,12 @@ export class ScheduleController {
     }
 
     init() {
+        window.addEventListener('online', () => {
+            if (this.dashboard.activeTabId === 'schedule-tab' &&
+                (this.lastResult?.offline || this.container?.querySelector('#schedule-retry-btn'))) {
+                void this.load(false);
+            }
+        });
         const settingsSaveBtn = document.getElementById('settings-student-id-save');
         const settingsInput = document.getElementById('settings-student-id-input');
         if (settingsSaveBtn && settingsInput) {
@@ -53,6 +59,7 @@ export class ScheduleController {
         if (!this.container) return;
 
         const studentId = this.scheduleService.getStudentIdForCurrentAccount();
+        if (this.lastResult && this.lastResult.studentId !== studentId) this.reset();
         if (!studentId) {
             this.dashboard.hideNavCacheInfo();
             renderScheduleOnboarding(this.container, async (enteredId) => {
@@ -100,6 +107,7 @@ export class ScheduleController {
 
         try {
             const result = await this.scheduleService.getSchedule(studentId, forceRefresh);
+            if (studentId !== this.scheduleService.getStudentIdForCurrentAccount()) return;
             this.lastResult = result;
 
             // Keep caching, ETag 304, cooldowns, and rate limits completely silent behind the UI.
@@ -111,11 +119,12 @@ export class ScheduleController {
             this._renderCurrent('');
             this.dashboard.updateNavCacheInfo(result.fetchedAt, () => this.load(true));
             this.scheduleService.markScheduleSeen(studentId);
-        } catch (err) {
+        } catch {
+            if (studentId !== this.scheduleService.getStudentIdForCurrentAccount() || this.lastResult) return;
             this.dashboard.hideNavCacheInfo();
             this.container.innerHTML = `
                 <div class="error-container">
-                    <p>${err.message || 'تعذر تحميل الجدول'}</p>
+                    <p>تم حفظ رقمك الأكاديمي. تعذّر تحميل الجدول الآن. تحقق من اتصالك بالإنترنت أو أعد المحاولة لاحقاً.</p>
                     <button type="button" id="schedule-retry-btn" class="secondary-btn">إعادة المحاولة</button>
                 </div>`;
             const retryBtn = document.getElementById('schedule-retry-btn');

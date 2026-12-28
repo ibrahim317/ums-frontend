@@ -1,3 +1,5 @@
+import { PENDING_SESSION } from './CredentialService.js';
+
 /**
  * ScheduleService - Integrates with ums-schedule-api (Go backend)
  * Handles per-account Student ID storage, normalization/validation,
@@ -48,25 +50,9 @@ export class ScheduleService {
     }
 
     /**
-     * Resolves the current logged-in UMS account key (username) from JWT or saved credentials.
+     * Resolves the account from local display metadata.
      */
     getCurrentAccountKey() {
-        const token = this.storage.getItem('ums_token');
-        if (token) {
-            try {
-                const parts = token.split('.');
-                if (parts.length === 3) {
-                    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-                    const payload = JSON.parse(atob(base64));
-                    if (payload && payload.username) {
-                        return String(payload.username).trim();
-                    }
-                }
-            } catch (e) {
-                // ignore malformed token
-            }
-        }
-
         const credsRaw = this.storage.getItem('ums_credentials');
         if (credsRaw) {
             try {
@@ -94,15 +80,25 @@ export class ScheduleService {
     }
 
     getStudentIdForCurrentAccount() {
+        if (this.storage.getItem('ums_token') === PENDING_SESSION) {
+            const pending = JSON.parse(this.storage.getItem('ums_pending_verification') || 'null');
+            return pending?.studentId || '';
+        }
         const key = this.getCurrentAccountKey();
         const map = this._readStudentIdMap();
-        return map[key] || '';
+        return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : '';
     }
 
     setStudentIdForCurrentAccount(rawId) {
         const check = this.validateStudentId(rawId);
         if (!check.valid) {
             throw new Error(check.error);
+        }
+        if (this.storage.getItem('ums_token') === PENDING_SESSION) {
+            const pending = JSON.parse(this.storage.getItem('ums_pending_verification') || 'null');
+            if (!pending?.username) throw new Error('يرجى تسجيل الدخول من جديد.');
+            this.storage.setItem('ums_pending_verification', JSON.stringify({ ...pending, studentId: check.normalized }));
+            return check.normalized;
         }
         const key = this.getCurrentAccountKey();
         const map = this._readStudentIdMap();
@@ -319,7 +315,8 @@ export class ScheduleService {
 
             const data = await parseJson();
             const etag = getHeader(resHeaders, 'ETag') || '';
-            const events = Array.isArray(data?.events) ? data.events : [];
+            if (!Array.isArray(data?.events)) throw new Error('تعذر قراءة الجدول حالياً.');
+            const events = data.events;
             const prevSerialized = cached ? JSON.stringify(cached.events || []) : null;
             const changed = !cached || prevSerialized !== JSON.stringify(events);
             const saved = this._saveCachedSchedule(normalizedId, {

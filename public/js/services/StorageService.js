@@ -54,6 +54,13 @@ export class StorageService {
         });
     }
 
+    clearAcademicCache() {
+        for (let i = this.storage.length - 1; i >= 0; i--) {
+            const key = this.storage.key(i);
+            if (key?.startsWith('cache_') && !key.startsWith('cache_schedule_')) this.removeItem(key);
+        }
+    }
+
     clearUserSession() {
         this.removeItem('ums_token');
         this.removeItem('ums_credentials');

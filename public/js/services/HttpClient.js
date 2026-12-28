@@ -1,3 +1,5 @@
+import { vault } from './CredentialService.js';
+
 /**
  * HttpClient handles HTTP communications, dynamically switching between
  * Capacitor's native HTTP plugin (for CORS bypass and cookie persistence on mobile)
@@ -33,7 +35,9 @@ export class HttpClient {
             readTimeout: options.readTimeout ?? 25000
         };
 
-        const res = await this.capacitorHttp.request(nativeOptions);
+        const res = options.savedLogin
+            ? await vault().login(options.savedLogin)
+            : await this.capacitorHttp.request(nativeOptions);
 
         return {
             status: res.status,

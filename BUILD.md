@@ -24,11 +24,10 @@ This command generates:
 
 ## Step 2: Bundle with Platform Dependencies
 
-Because the app depends on native SQLite bindings (`better-sqlite3`) and external launcher utilities (`xdg-open`), these native assets must be distributed alongside the executables.
+Because the app depends on native SQLite bindings (`better-sqlite3`) and external launcher utilities (`xdg-open`), these native assets must be distributed alongside the executables. Start with clean release directories. Never distribute `auth.db`, its journals, or existing archives containing them. The desktop server creates its own cache database. The first launch drops the legacy `users` table, which contained plaintext passwords. Schedule and Settings can open during an outage; academic data requires online verification. Previous backups and archives require separate cleanup.
 
 ### For Linux:
 1. Keep/copy the existing files in `build/linux/`:
-   - `auth.db` (Database)
    - `better_sqlite3.node` (Native SQLite addon)
    - `test_extension.node` (Helper native extension)
    - `xdg-open` (URL launcher tool)
@@ -39,7 +38,6 @@ Because the app depends on native SQLite bindings (`better-sqlite3`) and externa
 
 ### For Windows:
 1. Keep/copy the existing files in `build/win/`:
-   - `auth.db` (Database)
    - `better_sqlite3.node` (Native SQLite addon)
 2. Replace the old `build/win/ums-win.exe` with the new one generated in `dist/ums-win.exe`:
    ```bash
@@ -55,14 +53,14 @@ For example, if the current version in `package.json` is `1.2.0`:
 ### Linux Release:
 Set your terminal working directory to `build/linux` and run:
 ```bash
-zip -r ../linux-1.2.0.zip .
+zip ../linux-1.2.0.zip ums-linux better_sqlite3.node test_extension.node xdg-open
 ```
 This produces `build/linux-1.2.0.zip`.
 
 ### Windows Release:
 Set your terminal working directory to `build/win` and run:
 ```bash
-zip -r ../win-1.2.0.zip .
+zip ../win-1.2.0.zip ums-win.exe better_sqlite3.node
 ```
 This produces `build/win-1.2.0.zip`.
 
@@ -82,6 +80,9 @@ The mobile application is built using Capacitor.
 
 1. Set up the Android SDK (Android Studio is recommended).
 2. Set the `ANDROID_HOME` or `ANDROID_SDK_ROOT` environment variables if they are not already set.
+3. Use JDK 21. `./gradlew assembleDebug` uses the `.debug` app ID, the pilot at `https://ums-updates.iaboelsoud.com`, and `android/app/pilot-public.der`. The pilot is for testing without student credentials. Run `./gradlew installDebug` with a test emulator connected. See the [separate Go repository](https://github.com/ibrahim317/ums-updates) for publishing instructions.
+4. For a release, set `SGP_UPDATE_ORIGIN=https://ums-updates.iaboelsoud.com`, `SGP_UPDATE_PUBLIC_KEY` to the absolute path of `android/app/production-public.der`, and `SGP_UPDATE_CHANNEL=production`. Gradle checks the origin and public key. The APK fixes these values until the next Android release. See the [rollout notes](docs/android-updates.md) before distribution.
+5. Supply `SGP_ANDROID_KEYSTORE` (absolute path), `SGP_ANDROID_KEY_ALIAS`, `SGP_ANDROID_STORE_PASSWORD` and `SGP_ANDROID_KEY_PASSWORD` through the build environment's secret store. Use the approved Android signing identity for existing installations. Keep its backup and the separate web signing key outside the repository. Removing previously tracked signing files does not remove copies from Git history.
 
 ### Build Steps
 

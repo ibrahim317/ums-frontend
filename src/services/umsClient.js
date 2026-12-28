@@ -185,6 +185,12 @@ const umsHttpsAgent = new ConnectTimeoutHttpsAgent({
 
 const umsAxios = axios.create({
     httpsAgent: umsHttpsAgent,
+    beforeRedirect: options => {
+        if (options.protocol !== 'https:' || options.hostname !== UMS_HOST ||
+            (options.port && Number(options.port) !== 443) || options.auth) {
+            throw new Error('Unexpected UMS redirect');
+        }
+    },
     timeout: UMS_READ_TIMEOUT_MS
 });
 
@@ -499,9 +505,9 @@ const isPasswordResetUrl = (urlOrLocation) => {
 };
 
 const resolveUmsUrl = (location) => {
-    if (!location) return `${UMS_BASE_URL}/`;
-    if (/^https?:\/\//i.test(location)) return location;
-    return `${UMS_BASE_URL}${location.startsWith('/') ? location : `/${location}`}`;
+    const url = new URL(location || '/', UMS_BASE_URL);
+    if (url.origin !== UMS_BASE_URL || url.username || url.password) throw new Error('Unexpected UMS redirect');
+    return url.href;
 };
 
 const isPasswordResetHtml = (html) => {
@@ -714,6 +720,9 @@ const loginToUMS = async (username, password) => {
 
     let combinedCookies = mergeCookies(initialCookies, postResponse.headers['set-cookie']);
     const redirectLocation = postResponse.headers['location'] || '';
+    if (!redirectLocation || /\/App\/Login_Form(?:[/?#]|$)/i.test(resolveUmsUrl(redirectLocation))) {
+        throw new InvalidCredentialsError();
+    }
 
     // Case 1: Login directly redirects to /App/SetPassword
     if (isPasswordResetUrl(redirectLocation)) {
@@ -721,37 +730,33 @@ const loginToUMS = async (username, password) => {
         throw new PasswordResetRequiredError(resetInfo, resetCookies);
     }
 
-    // Case 2: Login redirects to another page (e.g. /UserInformation/MyAccount) which then redirects to /App/SetPassword
-    if (redirectLocation) {
-        try {
-            const probeResponse = await umsAxios.get(resolveUmsUrl(redirectLocation), {
-                headers: {
-                    'User-Agent': USER_AGENT,
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                    'Referer': loginUrl,
-                    'Cookie': withCulture(combinedCookies, 'ar')
-                },
-                maxRedirects: 0,
-                validateStatus: (status) => status >= 200 && status < 400
-            });
-            combinedCookies = mergeCookies(combinedCookies, probeResponse.headers['set-cookie']);
-            const probeLocation = probeResponse.headers['location'] || '';
-
-            if ((probeResponse.status === 301 || probeResponse.status === 302 || probeResponse.status === 303) && isPasswordResetUrl(probeLocation)) {
-                const { cookies: resetCookies, resetInfo } = await fetchPasswordResetPage(combinedCookies, 'ar', probeLocation);
-                throw new PasswordResetRequiredError(resetInfo, resetCookies);
-            }
-
-            if (probeResponse.status === 200 && isPasswordResetHtml(probeResponse.data)) {
-                const resetInfo = parsePasswordResetPage(probeResponse.data);
-                throw new PasswordResetRequiredError(resetInfo, combinedCookies);
-            }
-        } catch (err) {
-            if (err.code === 'PASSWORD_RESET_REQUIRED') {
-                throw err;
-            }
-            // Ignore transient probe errors so normal login isn't blocked if MyAccount is temporarily slow
-        }
+    // A redirect alone cannot unlock the desktop cache. Confirm its destination first.
+    const probe = await umsAxios.get(resolveUmsUrl(redirectLocation), {
+        headers: {
+            'User-Agent': USER_AGENT,
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Referer': loginUrl,
+            'Cookie': withCulture(combinedCookies, 'ar')
+        },
+        maxRedirects: 0,
+        validateStatus: status => status >= 200 && status < 500
+    });
+    combinedCookies = mergeCookies(combinedCookies, probe.headers['set-cookie']);
+    const probeLocation = probe.headers.location || '';
+    if ([301, 302, 303].includes(probe.status) && isPasswordResetUrl(probeLocation)) {
+        const { cookies, resetInfo } = await fetchPasswordResetPage(combinedCookies, 'ar', probeLocation);
+        throw new PasswordResetRequiredError(resetInfo, cookies);
+    }
+    const html = typeof probe.data === 'string' ? probe.data : '';
+    if (probe.status === 401 || probe.status === 403 || /\/App\/Login_Form(?:[/?#]|$)/i.test(probeLocation) ||
+        /<input[^>]+name=["']LoginName["']/i.test(html)) {
+        throw new InvalidCredentialsError();
+    }
+    if (probe.status !== 200 || !combinedCookies || !html.trim() || isMaintenanceHtml(html)) {
+        throw new UmsOfflineError();
+    }
+    if (isPasswordResetHtml(html)) {
+        throw new PasswordResetRequiredError(parsePasswordResetPage(html), combinedCookies);
     }
 
     return combinedCookies;

@@ -14,6 +14,15 @@ A modular dashboard application for UMS student grades.
 4. Open your browser and navigate to:
    http://localhost:3000
 
+## Publish a web update to the Android pilot
+
+After testing, committing and pushing your changes to `main`, run `npm run publish:web`.
+Use `npm run publish:web -- --dry-run` for a preview. See [setup, release checks and recovery](updates/README.md).
+
 ## Notes
 - Ensure you have Node.js installed.
 - The application uses a local SQLite database for caching which is automatically created on first run.
+- During a UMS outage, enter your credentials as usual to open Schedule and Settings. A new timetable needs an internet connection to the separate Schedule API. Grades, search and account details require a verified UMS login.
+- The desktop server holds the temporary password encrypted in memory for up to 30 minutes. Keep the app open to retry automatically. Refreshing the page keeps the pending session; restarting the server or letting the session expire requires re-entry. Logging out discards the temporary password.
+- Startup removes the legacy plaintext `users` table. Do not distribute the database or backups.
+- Android build 23 uses Android Keystore for saved passwords. See [credential protection](docs/android-updates.md#credentials-and-trust-boundaries) and [publishing a signed pilot update](updates/README.md).

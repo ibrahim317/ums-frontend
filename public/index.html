@@ -3,28 +3,21 @@
 
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>بوابة درجات الطالب</title>
     <meta name="description" content="عرض درجات أعمال السنة والـ GPA الخاصة بالطالب">
-    <link href="https://fonts.googleapis.com/css2?family=Alexandria:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="css/variables.css">
     <link rel="stylesheet" href="css/layout.css">
     <link rel="stylesheet" href="css/components.css">
     <link rel="stylesheet" href="css/grades.css">
     <link rel="stylesheet" href="css/search.css">
     <link rel="stylesheet" href="css/schedule.css">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script defer src="vendor/chart.js-4.5.1/chart.umd.js"></script>
 </head>
 
 <body>
-    <script>
-        (function() {
-            const savedTheme = localStorage.getItem('ums_theme');
-            if (savedTheme === 'dark' || (!savedTheme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
-                document.body.classList.add('dark-mode');
-            }
-        })();
-    </script>
+    <script src="js/theme.js"></script>
     <main class="app-container">
 
         <!-- TOP NAVBAR -->
@@ -73,7 +66,7 @@
                         <span class="ums-offline-dot"></span>
                         <strong id="login-ums-offline-notice-title">نظام UMS الرسمي متوقف حالياً</strong>
                     </div>
-                    <p id="login-ums-offline-notice-desc">يمكنك تسجيل الدخول الآن لاستخدام الجدول والمواعيد وباقي المميزات. سيتم حفظ بياناتك وتسجيل دخولك في UMS تلقائياً فور عودته للعمل.</p>
+                    <p id="login-ums-offline-notice-desc">تعذّر الاتصال بنظام UMS حالياً.</p>
                 </div>
 
                 <form id="login-form">
@@ -340,6 +333,7 @@
                                             </div>
                                             <button id="check-update-btn" class="secondary-btn" style="padding: 6px 12px; font-size: 0.85rem; margin: 0; min-height: unset; height: 32px; line-height: 20px;">التحقق من التحديثات</button>
                                         </li>
+                                        <li id="web-release-info" class="hidden grade-label"></li>
                                         <li id="update-status-li" class="hidden" style="flex-direction: column; align-items: flex-start; gap: 8px; border-top: 1px solid var(--border-color); padding-top: 12px; margin-top: 8px;">
                                             <span id="update-status-text" style="font-size: 0.9rem; color: var(--gold);">يتوفر تحديث جديد!</span>
                                             <button id="download-update-btn" class="primary-btn hidden" style="padding: 8px 16px; font-size: 0.85rem; margin: 0; width: 100%; min-height: unset; height: 36px; line-height: 20px;">تحميل التحديث الآن</button>
@@ -429,14 +423,30 @@
                         </div>
 
                         <div class="release-notes-timeline">
+                            <div class="term-section release-note-card">
+                                <div class="term-header release-note-header">
+                                    <div class="release-note-title-wrap">
+                                        <span class="term-badge release-version-badge current-version">v2.2.0</span>
+                                        <h2>تحديثات الواجهة في الخلفية</h2>
+                                    </div>
+                                    <span class="release-status-tag">الإصدار الحالي</span>
+                                </div>
+                                <div class="term-content release-note-content">
+                                    <ul class="release-note-list">
+                                        <li>تظهر تحسينات الواجهة في أندرويد عند تشغيل التطبيق من جديد دون مقاطعة استخدامك.</li>
+                                        <li>يشفّر أندرويد كلمات المرور المحفوظة على جهازك. حدّث التطبيق مباشرة دون حذفه للاحتفاظ ببياناتك.</li>
+                                        <li>إذا سجّلت الدخول أثناء توقف UMS، يمكنك متابعة استخدام الجدول والإعدادات. ستظهر الدرجات بعد التحقق من حسابك تلقائياً عند عودة النظام.</li>
+                                        <li>تعمل الخطوط والرسوم البيانية دون الحاجة إلى تحميلها من الإنترنت.</li>
+                                    </ul>
+                                </div>
+                            </div>
                             <!-- v2.1.1 -->
                             <div class="term-section release-note-card">
                                 <div class="term-header release-note-header">
                                     <div class="release-note-title-wrap">
-                                        <span class="term-badge release-version-badge current-version">v2.1.1</span>
+                                        <span class="term-badge release-version-badge">v2.1.1</span>
                                         <h2>إصلاح تحديث الجدول وتحسين تجربة العرض السلس</h2>
                                     </div>
-                                    <span class="release-status-tag">الإصدار الحالي</span>
                                 </div>
                                 <div class="term-content release-note-content">
                                     <ul class="release-note-list">

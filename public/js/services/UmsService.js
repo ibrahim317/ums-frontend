@@ -1,4 +1,5 @@
 import { HttpClient } from './HttpClient.js';
+import { SAVED_LOGIN, PENDING_SESSION, available, saveActive, startPending, isPending, resumeUnverifiedAccount } from './CredentialService.js';
 
 const UMS_BASE_URL = 'https://ums.asu.edu.eg';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0';
@@ -74,6 +75,15 @@ export class UmsService {
             checkedAt: 0
         };
         this._inFlightHealthProbe = null;
+        this.sessionGeneration = 0;
+    }
+
+    endSession() {
+        this.sessionGeneration++;
+        this.activeCookies = null;
+        this.activeCookiesTime = null;
+        this.pendingPasswordReset = null;
+        this._loginPromise = null;
     }
 
     _markUmsOnline(latencyMs = 0, slow = false, statusCode = null) {
@@ -197,7 +207,7 @@ export class UmsService {
      * Wraps UMS HTTP calls with separate connectTimeout (5s) and readTimeout (25s),
      * fast offline classification, and automatic circuit breaker updates.
      */
-    async _requestUms(options) {
+    async _requestUms(options, redirects = 0) {
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
             this._markUmsOffline('device_offline', null, 0);
             throw new UmsOfflineError(this._getOfflineMessage('device_offline'), 'device_offline', null);
@@ -207,12 +217,27 @@ export class UmsService {
         const readTimeout = options.readTimeout ?? UMS_READ_TIMEOUT_MS;
         const startedAt = Date.now();
 
+        const generation = this.sessionGeneration;
         try {
             const response = await this.http.request({
                 ...options,
+                url: this._resolveUmsUrl(options.url),
+                disableRedirects: true,
                 connectTimeout,
                 readTimeout
             });
+            if (generation !== this.sessionGeneration) throw new Error('Session ended');
+            // Only follow GETs, validating every destination before sending session cookies.
+            if (!options.disableRedirects && options.method === 'GET' &&
+                [301, 302, 303, 307, 308].includes(response.status)) {
+                const location = this._getHeaderString(response.headers, 'location');
+                if (!location || redirects >= 4) throw new Error('Invalid UMS redirect');
+                const url = this._resolveUmsUrl(new URL(location, options.url).href);
+                const headers = { ...options.headers };
+                const received = HttpClient.extractCookies(HttpClient.getHeaderValue(response.headers, 'set-cookie'));
+                if (received) headers.Cookie = HttpClient.mergeCookies(headers.Cookie || '', received);
+                return this._requestUms({ ...options, headers, url }, redirects + 1);
+            }
             const elapsedMs = Date.now() - startedAt;
 
             if (OFFLINE_HTTP_STATUSES.has(response.status)) {
@@ -228,7 +253,10 @@ export class UmsService {
             this._markUmsOnline(elapsedMs, elapsedMs > 5000, response.status);
             return response;
         } catch (error) {
-            if (error?.code === 'UMS_OFFLINE') throw error;
+            if (error?.code === 'UMS_OFFLINE' || error?.code === 'VAULT_UNAVAILABLE' || generation !== this.sessionGeneration) throw error;
+            if (error?.code === 'UMS_CONNECTION_FAILED') {
+                throw new UmsOfflineError(this._getOfflineMessage('unreachable'));
+            }
             const elapsedMs = Date.now() - startedAt;
             const classified = this._classifyNativeError(error, elapsedMs, connectTimeout);
 
@@ -381,9 +409,9 @@ export class UmsService {
     }
 
     _resolveUmsUrl(location) {
-        if (!location) return `${UMS_BASE_URL}/`;
-        if (/^https?:\/\//i.test(location)) return location;
-        return `${UMS_BASE_URL}${location.startsWith('/') ? location : `/${location}`}`;
+        const url = new URL(location || '/', UMS_BASE_URL);
+        if (url.origin !== UMS_BASE_URL || url.username || url.password) throw new Error('Unexpected UMS redirect');
+        return url.href;
     }
 
     _toPublicResetInfo(username, resetInfo = {}) {
@@ -399,7 +427,7 @@ export class UmsService {
     _storePendingReset(username, currentPassword, cookies, resetInfo) {
         this.pendingPasswordReset = {
             username,
-            currentPassword: currentPassword || null,
+            currentPassword: currentPassword === SAVED_LOGIN ? SAVED_LOGIN : null,
             cookies: cookies || '',
             resetInfo: resetInfo || {}
         };
@@ -461,13 +489,14 @@ export class UmsService {
             const mergedCookies = HttpClient.mergeCookies(baseCookies, setCookie);
             const resetInfo = this.parser.parsePasswordResetPage(htmlText);
             const creds = this.storage.getJson('ums_credentials') || {};
-            const publicInfo = this._storePendingReset(creds.username || '', creds.password || null, mergedCookies, resetInfo);
+            const publicInfo = this._storePendingReset(creds.username || '', SAVED_LOGIN, mergedCookies, resetInfo);
             throw new PasswordResetRequiredError(publicInfo, mergedCookies);
         }
     }
 
     /** Returns a lang-suffixed cache key; migrates old (no-suffix) keys as Arabic */
     _cacheKey(base) {
+        this._requireVerifiedSession();
         const lang = this.getCulture();
         const suffixedKey = `${base}_${lang}`;
         // Backward compat: if suffixed key doesn't exist but old unsuffixed key does, treat it as _ar
@@ -479,19 +508,25 @@ export class UmsService {
         return suffixedKey;
     }
 
-    _completeOfflineLogin(username, password, reason = 'unreachable') {
+    async _completeOfflineLogin(username, password, reason = 'unreachable') {
         const trimmedUsername = typeof username === 'string' ? username.trim() : '';
+        let pendingVerification = true;
+        if (password !== SAVED_LOGIN) {
+            await startPending(this.storage, trimmedUsername, password);
+        } else {
+            if (!await available(trimmedUsername)) throw new UmsOfflineError(undefined, reason);
+            pendingVerification = resumeUnverifiedAccount(this.storage, trimmedUsername);
+            if (!pendingVerification) await saveActive(this.storage, trimmedUsername, password);
+        }
         this.pendingPasswordReset = null;
         this.activeCookies = null;
         this.activeCookiesTime = null;
-        this.storage.setJson('ums_credentials', { username: trimmedUsername, password });
-        this.storage.setItem('ums_token', 'local_session');
         return {
             success: true,
-            token: 'local_session',
+            token: pendingVerification ? PENDING_SESSION : 'local_session',
             username: trimmedUsername,
             offlineLogin: true,
-            pendingVerification: true,
+            pendingVerification,
             umsOffline: true,
             umsOfflineReason: reason || 'unreachable'
         };
@@ -499,14 +534,14 @@ export class UmsService {
 
     /**
      * Authenticates with UMS, obtaining and caching cookies.
-     * When allowOffline is true and UMS is offline, stores credentials locally so the user
-     * can access offline/independent features (e.g. Schedule) and auto-sync once UMS returns.
+     * First-time offline users get a provisional schedule-only session.
      * @param {string} username 
      * @param {string} password 
      * @param {Object} options
      * @returns {Promise<Object>} Success flag and token
      */
     async login(username, password, options = {}) {
+        const generation = this.sessionGeneration;
         const { allowOffline = true } = options || {};
         const trimmedUsername = typeof username === 'string' ? username.trim() : '';
         const loginUrl = 'https://ums.asu.edu.eg/App/Login_Form';
@@ -542,28 +577,7 @@ export class UmsService {
         }
 
         // 2. POST request to complete login (disableRedirects to read the redirect response cookies)
-        const params = new URLSearchParams();
-        params.append('__RequestVerificationToken', requestVerificationToken);
-        params.append('DomainName', '@cis.asu.edu.eg');
-        params.append('DomainName', '');
-        params.append('LoginName', trimmedUsername);
-        params.append('password', password);
-        params.append('RememberMe', 'false');
-
-        const postResponse = await this._requestUms({
-            url: loginUrl,
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Origin': 'https://ums.asu.edu.eg',
-                'Referer': loginUrl,
-                'Cookie': initialCookies
-            },
-            data: params.toString(),
-            disableRedirects: true
-        });
+        const postResponse = await this._postLogin(trimmedUsername, password, requestVerificationToken, initialCookies);
 
         if (postResponse.status >= 500) {
             if (OFFLINE_HTTP_STATUSES.has(postResponse.status)) {
@@ -586,6 +600,9 @@ export class UmsService {
         const postCookies = HttpClient.extractCookies(HttpClient.getHeaderValue(postResponse.headers, 'set-cookie'));
         let combinedCookies = HttpClient.mergeCookies(initialCookies, postCookies);
         const redirectLocation = this._getHeaderString(postResponse.headers, 'location');
+        if (!redirectLocation || /\/App\/Login_Form(?:[/?#]|$)/i.test(this._resolveUmsUrl(redirectLocation))) {
+            throw new InvalidCredentialsError(undefined, trimmedUsername);
+        }
 
         // Detect forced password reset directly from redirect Location
         if (this._isPasswordResetUrl(redirectLocation)) {
@@ -616,6 +633,15 @@ export class UmsService {
                 const probeSetCookie = HttpClient.extractCookies(HttpClient.getHeaderValue(probeRes.headers, 'set-cookie'));
                 combinedCookies = HttpClient.mergeCookies(combinedCookies, probeSetCookie);
                 const probeLocation = this._getHeaderString(probeRes.headers, 'location');
+                if (isPending(this.storage)) {
+                    if (probeRes.status === 401 || probeRes.status === 403 ||
+                        /\/App\/Login_Form(?:[/?#]|$)/i.test(probeLocation)) {
+                        throw new InvalidCredentialsError(undefined, trimmedUsername);
+                    }
+                    if (probeRes.status !== 200 && !this._isPasswordResetUrl(probeLocation)) {
+                        throw new UmsOfflineError();
+                    }
+                }
 
                 if ((probeRes.status === 301 || probeRes.status === 302 || probeRes.status === 303) && this._isPasswordResetUrl(probeLocation)) {
                     const { cookies: resetCookies, resetInfo } = await this._fetchPasswordResetPage(combinedCookies, probeLocation);
@@ -630,6 +656,11 @@ export class UmsService {
 
                 if (probeRes.status === 200) {
                     const probeHtml = await probeRes.text();
+                    if (isPending(this.storage) && this._isMaintenanceHtml(probeHtml)) throw new UmsOfflineError();
+                    if (isPending(this.storage) && (!combinedCookies || !probeHtml.trim() ||
+                        /<input[^>]+name=["']LoginName["']/i.test(probeHtml))) {
+                        throw new InvalidCredentialsError(undefined, trimmedUsername);
+                    }
                     if (this.parser.isPasswordResetHtml(probeHtml)) {
                         const resetInfo = this.parser.parsePasswordResetPage(probeHtml);
                         const publicInfo = this._storePendingReset(trimmedUsername, password, combinedCookies, resetInfo);
@@ -642,14 +673,14 @@ export class UmsService {
                     }
                 }
             } catch (probeErr) {
-                // Ignore transient probe errors
+                if (isPending(this.storage) || generation !== this.sessionGeneration) throw probeErr;
             }
         }
 
         // Store credentials & token locally
+        if (generation !== this.sessionGeneration) throw new Error('Session ended');
         this.pendingPasswordReset = null;
-        this.storage.setJson('ums_credentials', { username: trimmedUsername, password });
-        this.storage.setItem('ums_token', 'local_session');
+        await saveActive(this.storage, trimmedUsername, password);
         
         // Cache session cookies in memory
         this.activeCookies = combinedCookies;
@@ -657,10 +688,16 @@ export class UmsService {
 
         return { success: true, token: 'local_session', username: trimmedUsername };
         } catch (error) {
-            if (error?.code === 'UMS_OFFLINE' && allowOffline !== false) {
+            if (generation === this.sessionGeneration && error?.code === 'UMS_OFFLINE' && allowOffline !== false) {
                 return this._completeOfflineLogin(trimmedUsername, password, error.reason);
             }
             throw error;
+        }
+    }
+
+    _requireVerifiedSession() {
+        if (this.storage.getItem('ums_token') !== 'local_session' || !this.storage.getJson('ums_credentials')?.username) {
+            throw Object.assign(new Error('يلزم التحقق من حساب UMS أولاً.'), { code: 'VERIFICATION_REQUIRED' });
         }
     }
 
@@ -669,6 +706,7 @@ export class UmsService {
      * @returns {Promise<string>} Valid cookies string
      */
     async getValidCookies() {
+        this._requireVerifiedSession();
         if (this.activeCookies && this.activeCookiesTime && (Date.now() - this.activeCookiesTime < 15 * 60 * 1000)) {
             return this.activeCookies;
         }
@@ -683,23 +721,51 @@ export class UmsService {
         }
 
         // Use promise coalescing for concurrent requests
+        const generation = this.sessionGeneration;
         this._loginPromise = (async () => {
             try {
-                const cookies = await this._loginForCookies(creds.username, creds.password);
+                const cookies = await this._loginForCookies(creds.username, SAVED_LOGIN);
+                if (generation !== this.sessionGeneration) throw new Error('Session ended');
                 this.activeCookies = cookies;
                 this.activeCookiesTime = Date.now();
                 return cookies;
             } finally {
-                this._loginPromise = null;
+                if (generation === this.sessionGeneration) this._loginPromise = null;
             }
         })();
 
         return this._loginPromise;
     }
 
-    /**
-     * Helper to retrieve cookies without mutating general auth storage state.
-     */
+    async _postLogin(username, password, verificationToken, cookies) {
+        const url = `${UMS_BASE_URL}/App/Login_Form`;
+        if (password === SAVED_LOGIN) {
+            try {
+                return await this._requestUms({ url, method: 'POST', savedLogin: { username, verificationToken, cookies } });
+            } catch (error) {
+                if (error.code === 'VAULT_UNAVAILABLE') {
+                    throw new InvalidCredentialsError('يرجى إعادة إدخال كلمة المرور لمزامنة حسابك.', username);
+                }
+                throw error;
+            }
+        }
+        const data = new URLSearchParams([
+            ['__RequestVerificationToken', verificationToken],
+            ['DomainName', '@cis.asu.edu.eg'], ['DomainName', ''],
+            ['LoginName', username], ['password', password], ['RememberMe', 'false']
+        ]);
+        return this._requestUms({
+            url, method: 'POST', data: data.toString(), disableRedirects: true,
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'User-Agent': USER_AGENT,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Origin': UMS_BASE_URL, 'Referer': url, 'Cookie': cookies
+            }
+        });
+    }
+
+    /** Retrieve fresh cookies without mutating the active account. */
     async _loginForCookies(username, password) {
         const loginUrl = 'https://ums.asu.edu.eg/App/Login_Form';
         
@@ -724,28 +790,7 @@ export class UmsService {
             throw new Error('Verification token missing during silent login.');
         }
 
-        const params = new URLSearchParams();
-        params.append('__RequestVerificationToken', token);
-        params.append('DomainName', '@cis.asu.edu.eg');
-        params.append('DomainName', '');
-        params.append('LoginName', username);
-        params.append('password', password);
-        params.append('RememberMe', 'false');
-
-        const postResponse = await this._requestUms({
-            url: loginUrl,
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Origin': 'https://ums.asu.edu.eg',
-                'Referer': loginUrl,
-                'Cookie': initialCookies
-            },
-            data: params.toString(),
-            disableRedirects: true
-        });
+        const postResponse = await this._postLogin(username, password, token, initialCookies);
 
         if (postResponse.status >= 500) {
             throw new Error(`UMS server error (${postResponse.status})`);
@@ -763,6 +808,9 @@ export class UmsService {
         const postCookies = HttpClient.extractCookies(HttpClient.getHeaderValue(postResponse.headers, 'set-cookie'));
         let combinedCookies = HttpClient.mergeCookies(initialCookies, postCookies);
         const redirectLocation = this._getHeaderString(postResponse.headers, 'location');
+        if (!redirectLocation || /\/App\/Login_Form(?:[/?#]|$)/i.test(this._resolveUmsUrl(redirectLocation))) {
+            throw new InvalidCredentialsError(undefined, username);
+        }
 
         if (this._isPasswordResetUrl(redirectLocation)) {
             const { cookies: resetCookies, resetInfo } = await this._fetchPasswordResetPage(combinedCookies, redirectLocation);
@@ -817,13 +865,13 @@ export class UmsService {
 
         if (!session) {
             const creds = this.storage.getJson('ums_credentials');
-            if (!creds || !creds.username || !creds.password) {
+            if (!creds?.username || !await available(creds.username)) {
                 return {
                     success: false,
                     error: 'انتهت جلسة إعادة تعيين كلمة المرور. يرجى تسجيل الدخول مرة أخرى.'
                 };
             }
-            const loginRes = await this.login(creds.username, creds.password);
+            const loginRes = await this.login(creds.username, SAVED_LOGIN, { allowOffline: false });
             if (loginRes.success) {
                 return {
                     success: false,
@@ -901,7 +949,7 @@ export class UmsService {
 
         const verifyNewLogin = async (redirectLocation = '') => {
             try {
-                const verifyRes = await this.login(session.username, newPassword);
+                const verifyRes = await this.login(session.username, newPassword, { allowOffline: false });
                 if (verifyRes.success) {
                     return {
                         success: true,
@@ -940,7 +988,7 @@ export class UmsService {
 
             if (session.currentPassword) {
                 try {
-                    await this.login(session.username, session.currentPassword);
+                    await this.login(session.username, session.currentPassword, { allowOffline: false });
                 } catch (e) {}
             }
 

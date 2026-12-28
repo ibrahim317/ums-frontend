@@ -1,3 +1,5 @@
+import { appState } from '../services/AppState.js';
+
 /**
  * ScheduleRenderer - Renders the Student ID onboarding card, filter chips,
  * upcoming schedule timeline with countdowns/badges, and 7-day past events.
@@ -376,7 +378,7 @@ export function renderScheduleView(container, state) {
 
         ${bodyHtml}
 
-        <div class="schedule-whatsapp-card">
+        ${appState.scheduleContactCard ? `<div class="schedule-whatsapp-card">
             <div class="schedule-whatsapp-text">
                 <strong>عايز تضيف مادة أو جدول مش ظاهر؟</strong>
                 <span>ابعت كشف أو ملف المادة على واتساب وهيتم إضافتها للجدول.</span>
@@ -387,7 +389,7 @@ export function renderScheduleView(container, state) {
                 </svg>
                 تواصل عبر واتساب
             </a>
-        </div>
+        </div>` : ''}
     `;
 
     const filtersRow = document.getElementById('schedule-filters-row');

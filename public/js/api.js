@@ -3,6 +3,7 @@ import { StorageService } from './services/StorageService.js';
 import { UmsParser } from './services/UmsParser.js';
 import { UmsService } from './services/UmsService.js';
 import { getToken } from './auth.js';
+import { SAVED_LOGIN, activateVerified, isPending, markPending } from './services/CredentialService.js';
 
 // --- Detect Environment ---
 // True when running natively inside the Android web container (APK)
@@ -15,9 +16,17 @@ const umsParser = new UmsParser();
 const getCulture = () => localStorage.getItem('ums_culture') || 'ar';
 const umsService = new UmsService(httpClient, storageService, umsParser, getCulture);
 
+export const endSession = () => {
+    if (isCapacitor) {
+        umsService.endSession();
+        window.Capacitor.Plugins.CapacitorCookies?.clearAllCookies().catch(() => {});
+    } else if (getToken()) {
+        void fetch('/api/logout', { method: 'POST', headers: getBrowserHeaders() }).catch(() => {});
+    }
+};
+
 // --- Helpers for Browser Fallback ---
 const getBrowserHeaders = () => ({
-    'Authorization': `Bearer ${getToken()}`,
     'Content-Type': 'application/json',
     'X-Culture': getCulture()
 });
@@ -146,11 +155,26 @@ export const checkUmsStatus = async (force = false) => {
     }
 };
 
-/**
- * Authenticates user credentials.
- * When allowOffline is true (default), allows signing in while UMS is offline so users can
- * access independent features (like Schedule) and auto-verify once UMS comes back online.
- */
+async function desktopLogin(path, body) {
+    const pending = isPending(storageService) && storageService.getJson('ums_pending_verification');
+    const response = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    });
+    const result = await response.json();
+    if (pending && (!isPending(storageService) ||
+        pending.since !== storageService.getJson('ums_pending_verification')?.since)) {
+        return { success: false };
+    }
+    if (result.success) {
+        if (result.pendingVerification) markPending(storageService, result.username);
+        else activateVerified(storageService, result.username);
+    }
+    return result;
+}
+
+// Only an initial login may opt into provisional schedule access.
 export const loginAPI = async (username, password, options = {}) => {
     const { allowOffline = true } = options || {};
     if (isCapacitor) {
@@ -168,20 +192,18 @@ export const loginAPI = async (username, password, options = {}) => {
             if (error?.code === 'INVALID_CREDENTIALS') {
                 return {
                     success: false,
+                    credentialsChanged: true,
                     error: error.message || 'اسم المستخدم أو كلمة المرور غير صحيحة.'
                 };
             }
-            console.error('API Login Error:', error);
+            if (error?.code === 'VAULT_UNAVAILABLE') {
+                return { success: false, error: 'تعذّر الوصول إلى التخزين الآمن. افتح قفل الجهاز وحاول مرة أخرى.' };
+            }
             return { success: false, error: error?.message || 'اسم المستخدم أو كلمة المرور غير صحيحة، أو نظام UMS غير متاح.' };
         }
     } else {
-        // Desktop binary (.exe/.elf) fallback
-        const response = await fetch('/api/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username, password, allowOffline })
-        });
-        return response.json();
+        if (password === SAVED_LOGIN) return desktopLogin('/api/pending-login', { username });
+        return desktopLogin('/api/login', { username, password, allowOffline });
     }
 };
 
@@ -205,17 +227,7 @@ export const resetPasswordAPI = async ({ resetSessionId = null, newPassword, con
             return { success: false, error: error?.message || 'تعذر تغيير كلمة المرور. يرجى المحاولة مرة أخرى.' };
         }
     } else {
-        const headers = { 'Content-Type': 'application/json' };
-        const token = getToken();
-        if (token) {
-            headers['Authorization'] = `Bearer ${token}`;
-        }
-        const response = await fetch('/api/reset-password', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ resetSessionId, newPassword, confirmPassword })
-        });
-        return response.json();
+        return desktopLogin('/api/reset-password', { newPassword, confirmPassword });
     }
 };
 
