@@ -14,9 +14,9 @@ A modular dashboard application for UMS student grades.
 4. Open your browser and navigate to:
    http://localhost:3000
 
-## Publish a web update to the Android pilot
+## Publish an Android web update
 
-After testing, committing and pushing your changes to `main`, run `npm run publish:web`.
+After testing, committing and pushing your changes to `main`, run `npm run publish:web` for pilot or `npm run publish:web -- --production` for production. Both upload directly to the update service.
 Use `npm run publish:web -- --dry-run` for a preview. See [setup, release checks and recovery](updates/README.md).
 
 ## Notes

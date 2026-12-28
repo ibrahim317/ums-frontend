@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign, createHash } from 'node:crypto';
-import { parseRelease, verifyBundle } from '../updates/publish.mjs';
+import { generateKeyPairSync, sign, verify, createHash } from 'node:crypto';
+import { parseRelease, verifyBundle, options, upload } from '../updates/publish.mjs';
 import { checkTarget, deploy, origin } from '../updates/rukn.mjs';
 
 test('publisher checks signatures, build, rollout and ZIP contents before shipping', () => {
@@ -40,7 +40,7 @@ function fixture(overrides = {}) {
         validate_deployment_plan: {
             valid: true, uuid, commit, repo, domain: new URL(origin).hostname,
             plan: { strategy: 'dockerfile', dockerfile, memory_mib: 128, port: 8088,
-                database: 'none', health_path: '/healthz', env: ['GOMEMLIMIT=96MiB'] }
+                database: 'sqlite', health_path: '/healthz', env: ['GOMEMLIMIT=96MiB'] }
         },
         submit_deployment_plan: job,
         get_deployment: { ...job, status: 'deployed' },
@@ -84,4 +84,52 @@ test('a conflicting deployment or unexpected plan stops before submission', asyn
         await assert.rejects(deploy(call, commit, dockerfile, false, noWait), /Rukn/);
         assert.ok(!calls.some(c => c.name === 'submit_deployment_plan'));
     }
+});
+
+test('server migration requires an explicit one-time mount and a matching preview', async t => {
+    t.mock.method(console, 'log', () => {});
+    const { call, calls } = fixture();
+    const migrate = (...args) => deploy(...args, commit, dockerfile, false, noWait, { addVolume: true });
+    await assert.rejects(migrate(call), /preview/);
+    assert.ok(!calls.some(c => c.name === 'submit_deployment_plan'));
+    await migrate(async (name, args) => {
+        const result = await call(name, args);
+        if (name === 'validate_deployment_plan') result.add_volume = '/data';
+        return result;
+    });
+    const submitted = calls.find(c => c.name === 'submit_deployment_plan');
+    assert.deepEqual(submitted.args.plan.database, { type: 'sqlite', add_volume: true });
+});
+
+test('direct publication is pilot by default and production and rollback are explicit', () => {
+    assert.equal(options([]).channel, 'pilot');
+    assert.equal(options(['--production']).channel, 'production');
+    assert.equal(options(['--rollback', 'builtin']).rollback, 'builtin');
+    assert.equal(options(['--production', '--rollback', 'a'.repeat(64)]).channel, 'production');
+    for (const args of [['--rollback', 'x'], ['--validate', '--resume'], ['--rollback', 'builtin', '--resume'], ['--dry-run', '--validate'], ['--prod']]) {
+        assert.throws(() => options(args));
+    }
+    verifyBundle({ bundle: 'builtin' }, Buffer.alloc(0));
+    assert.throws(() => verifyBundle({ bundle: 'builtin' }, Buffer.from('zip')));
+});
+
+test('upload proof binds the manifest to its channel and operation; conflicts stop publication', async t => {
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const raw = Buffer.from('manifest');
+    const zip = Buffer.from('zip');
+    const fake = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 204 }));
+    for (const validate of [true, false]) {
+        await upload('production', privateKey, { raw, zip }, validate);
+        const [url, req] = fake.mock.calls.at(-1).arguments;
+        const path = `/v1/production/23/${validate ? 'validate' : 'publish'}`;
+        assert.equal(url, origin + path);
+        assert.equal(req.redirect, 'error');
+        assert.equal(req.method, 'POST');
+        assert.equal(req.body.toString(), 'manifest\nzip');
+        const proof = Buffer.from(req.headers.Authorization.slice(4), 'base64');
+        assert.ok(verify('sha256', Buffer.from(`SGP POST ${path}\nmanifest`), publicKey, proof));
+        assert.ok(!verify('sha256', Buffer.from(`SGP POST ${path}\nother`), publicKey, proof));
+    }
+    fake.mock.mockImplementation(async () => new Response(null, { status: 409 }));
+    await assert.rejects(upload('production', privateKey, { raw, zip }), /409/);
 });

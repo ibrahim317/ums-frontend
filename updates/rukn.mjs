@@ -133,13 +133,14 @@ export async function checkJobs(call, resumeCommit) {
     return current || (resumeCommit && jobs.find(job => job.status === 'deployed' && job.commit === resumeCommit));
 }
 
-export async function deploy(call, commit, dockerfile, resume, wait = delay) {
+// Server maintenance only. Web releases use the signed upload API.
+export async function deploy(call, commit, dockerfile, resume, wait = delay, { addVolume = false } = {}) {
     const input = {
         uuid, commit,
         plan: {
             version: 1, strategy: 'dockerfile', build: { dockerfile: 'Dockerfile' },
             runtime: { port: 8088, memory: '128Mi', env: ['GOMEMLIMIT=96MiB'] },
-            database: { type: 'none' }, healthcheck: { path: '/healthz' }
+            database: { type: 'sqlite', ...(addVolume && { add_volume: true }) }, healthcheck: { path: '/healthz' }
         }
     };
     let job = await checkJobs(call, resume ? commit : undefined);
@@ -149,7 +150,8 @@ export async function deploy(call, commit, dockerfile, resume, wait = delay) {
         if (!preview.valid || preview.uuid !== uuid || preview.commit !== commit ||
             preview.domain !== domain || preview.repo !== repo || p?.strategy !== 'dockerfile' ||
             p.dockerfile?.trim() !== dockerfile.trim() || p.memory_mib !== 128 || p.port !== 8088 ||
-            p.database !== 'none' || p.health_path !== '/healthz' || p.env?.length !== 1 ||
+            p.database !== 'sqlite' || p.database_path || preview.add_volume !== (addVolume ? '/data' : undefined) ||
+            p.health_path !== '/healthz' || p.env?.length !== 1 ||
             p.env[0] !== 'GOMEMLIMIT=96MiB') throw Error('Rukn preview differs from the expected deployment.');
         job = await call('submit_deployment_plan', input);
     }
