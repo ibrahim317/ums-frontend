@@ -810,6 +810,7 @@ export class DashboardController {
      * Resets dashboard HTML elements and clears navigation cache display.
      */
     resetUI() {
+        this._selectTab('year-work-tab');
         this.lastSilentRecoveryCheckAt = 0;
         this.yearWorkFetchPromises.clear();
         this.pendingPasswordReset = null;
@@ -832,6 +833,11 @@ export class DashboardController {
             if (container) container.replaceChildren();
         }
         this.searchController?.clearSearch();
+        this.searchController?.closeSearch();
+        document.getElementById('search-results')?.replaceChildren();
+        document.getElementById('search-detail')?.replaceChildren();
+        const studentId = document.getElementById('settings-student-id-input');
+        if (studentId) studentId.value = '';
         if (this.yearSelect) {
             this.yearSelect.innerHTML = '<option value="">جاري التحميل...</option>';
             this.yearSelect.disabled = true;
@@ -2256,6 +2262,11 @@ export class DashboardController {
             this.showToast('ستتاح الدرجات والتحليلات بعد التحقق من حساب UMS. يمكنك استخدام الجدول والإعدادات الآن.', 'info');
             return;
         }
+        this._selectTab(targetId);
+        return this._loadTab(targetId);
+    }
+
+    _selectTab(targetId) {
         this.activeTabId = targetId;
         const isGradesHub = targetId === 'year-work-tab' || targetId === 'gpa-tab';
         const isInsightsHub = targetId === 'predictor-tab' || targetId === 'analytics-tab';
@@ -2317,7 +2328,9 @@ export class DashboardController {
         if (this.scheduleTab) this.scheduleTab.classList.add('hidden');
         if (this.settingsTab) this.settingsTab.classList.add('hidden');
         if (this.releaseNotesTab) this.releaseNotesTab.classList.add('hidden');
+    }
 
+    async _loadTab(targetId) {
         if (targetId === 'year-work-tab') {
             const container = document.getElementById('grades-container');
             if (container && container.children.length === 0) {

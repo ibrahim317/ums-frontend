@@ -36,6 +36,7 @@ export const saveAccount = (username) => {
 
 export const removeAccount = async (username) => {
     if (isAndroid()) await vault().forget({ username });
+    storage.removeAccountGrades(username);
     let accounts = getSavedAccounts();
     accounts = accounts.filter(acc => acc.username !== username);
     storage.setJson('ums_saved_accounts', accounts);

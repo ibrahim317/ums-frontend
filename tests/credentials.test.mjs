@@ -49,6 +49,111 @@ test('legacy active password wins; inactive accounts keep their own verification
     assert.deepEqual(storage.getJson('ums_saved_accounts'), [{ username: 'one' }, { username: 'two', needsVerification: true }]);
 });
 
+test('Android logout preserves only the verified owner’s grades, in both languages and by academic year', async () => {
+    const { service, storage, records } = fixture();
+    for (const username of ['one','one:two']) records.set(username, 'fixture');
+    storage.setJson('ums_saved_accounts', [...records.keys()].map(username => ({username})));
+    storage.setJson('ums_credentials', { username: 'one' });
+    storage.setItem('ums_token', 'local_session');
+    const legacy = {
+        cache_gpa: { years: ['Arabic'] },
+        cache_gpa_en: { years: ['English'] },
+        cache_yearwork_default_ar: { terms: ['first'] },
+        cache_yearwork_7_ar: { terms: ['previous'] },
+        cache_academic_years_ar: ['2025'],
+        cache_current_courses_ar: { courses: ['Math'] },
+        cache_my_account_ar: { levelText: 'Private' }
+    };
+    for (const [key, data] of Object.entries(legacy)) {
+        storage.setJson(key, { data, updatedAt: '2024-01-01T00:00:00Z' });
+    }
+    await migrateCredentials(storage);
+    await migrateCredentials(storage);
+    for (const key of Object.keys(legacy)) assert.equal(storage.getItem(key), null);
+    service._markUmsOffline('maintenance');
+    assert.equal((await service.getMyAccountInfo()).data.levelText, 'Private');
+    storage.clearUserSession();
+    await assert.rejects(service.getGPA(), { code: 'VERIFICATION_REQUIRED' });
+    await migrateCredentials(storage);
+    await service.login('one:two', SAVED_LOGIN);
+    await assert.rejects(service.getGPA(), { code: 'UMS_OFFLINE' });
+    await assert.rejects(service.getYearWorkGrades('7'), { code: 'UMS_OFFLINE' });
+    storage.setCache(service._cacheKey('cache_gpa'), { years: ['second'] });
+    storage.clearUserSession();
+    await service.login('one', SAVED_LOGIN);
+    assert.deepEqual((await service.getAcademicYears()).data, ['2025']);
+    assert.deepEqual((await service.getCurrentCourses()).data.courses, ['Math']);
+    assert.deepEqual((await service.getYearWorkGrades('')).data.terms, ['first']);
+    assert.deepEqual((await service.getYearWorkGrades('7')).data.terms, ['previous']);
+    await assert.rejects(service.getMyAccountInfo(), { code: 'UMS_OFFLINE' });
+    assert.deepEqual((await service.getGPA()).data.years, ['Arabic']);
+    service.getCulture = () => 'en';
+    assert.deepEqual((await service.getGPA()).data.years, ['English']);
+    service.getCulture = () => 'ar';
+    storage.clearUserSession();
+    storage.removeAccountGrades('one');
+    assert.equal(storage.getItem(storage.academicKey('one','cache_gpa_en')), null);
+    assert.equal(storage.getItem(storage.academicKey('one','cache_yearwork_7_ar')), null);
+    await service.login('one:two', SAVED_LOGIN);
+    assert.deepEqual((await service.getGPA()).data.years, ['second']);
+});
+
+test('unowned grades are never promoted and provisional sessions cannot read retained grades', async () => {
+    const { service, storage, records } = fixture();
+    records.set('one', 'fixture');
+    storage.setJson('ums_saved_accounts', [{ username: 'one', needsVerification: true }]);
+    storage.setCache('cache_gpa_ar', { years: ['unowned'] });
+    const retained = storage.academicKey('one', 'cache_gpa_ar');
+    storage.setCache(retained, { years: ['private'] });
+    await migrateCredentials(storage);
+    assert.equal(storage.getItem('cache_gpa_ar'), null);
+    service._markUmsOffline('maintenance');
+    await service.login('one', SAVED_LOGIN);
+    await migrateCredentials(storage);
+    await assert.rejects(service.getGPA(), { code: 'VERIFICATION_REQUIRED' });
+    assert.deepEqual(storage.getJson(retained).data.years, ['private']);
+});
+
+test('late UMS failure after switching accounts cannot return the previous owner’s cached GPA', async () => {
+    const { storage, service, http } = fixture();
+    storage.setJson('ums_credentials', { username: 'one' });
+    storage.setItem('ums_token', 'local_session');
+    storage.setCache(service._cacheKey('cache_gpa'), { years: ['private'] });
+    service.activeCookies = 'fixture=1';
+    service.activeCookiesTime = Date.now();
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    http.request = () => { started.resolve(); return response.promise; };
+    const pending = service.getGPA(true);
+    await started.promise;
+    service.endSession();
+    storage.clearUserSession();
+    storage.setJson('ums_credentials', { username: 'two' });
+    storage.setItem('ums_token', 'local_session');
+    response.reject(new Error('offline'));
+    await assert.rejects(pending, /Session ended/);
+    assert.equal(storage.getJson(service._cacheKey('cache_gpa')), null);
+});
+
+test('a full WebView can read old grades and retry migration after space becomes available', async () => {
+    const { storage, service } = fixture();
+    storage.setJson('ums_credentials', { username: 'one' });
+    storage.setItem('ums_token', 'local_session');
+    storage.setCache('cache_gpa_ar', { years: ['old'] });
+    const write = storage.storage.setItem;
+    storage.storage.setItem = (key, value) => {
+        if (key.startsWith('ums_academic:')) throw new DOMException('full', 'QuotaExceededError');
+        write(key, value);
+    };
+    await migrateCredentials(new StorageService(storage.storage));
+    assert.deepEqual((await service.getGPA()).data.years, ['old']);
+    assert.ok(storage.getItem('cache_gpa_ar'));
+    storage.storage.setItem = write;
+    await migrateCredentials(storage);
+    assert.equal(storage.getItem('cache_gpa_ar'), null);
+    assert.deepEqual((await service.getGPA()).data.years, ['old']);
+});
+
 test('a failed vault import removes plaintext but preserves a verified session and its caches', async () => {
     const { storage, vault, service, http } = fixture();
     vault.save = async () => { throw Error('locked'); };

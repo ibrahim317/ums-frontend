@@ -33,7 +33,7 @@ export async function saveActive(storage, username, password) {
 export function activateVerified(storage, username) {
     if (isPending(storage)) {
         const pending = storage.getJson('ums_pending_verification');
-        if (pending?.username !== username) storage.clearAcademicCache();
+        if (pending?.username !== username) storage.clearSessionAcademicCache();
         if (pending?.studentId) {
             const ids = storage.getJson('ums_schedule_student_ids') || {};
             if ((pending.migrated && pending.username === username) || !Object.prototype.hasOwnProperty.call(ids, username)) {
@@ -59,7 +59,7 @@ export function resumeUnverifiedAccount(storage, username) {
     // A native entry by itself can also belong to a provisional sign-in.
     if (!account) throw new Error('اختر حساباً من قائمة الحسابات المحفوظة.');
     if (!account.needsVerification && !account.needsPassword) return false;
-    storage.clearAcademicCache();
+    storage.clearSessionAcademicCache();
     savePendingAccount(storage, username, { saved: true });
     return true;
 }
@@ -152,17 +152,22 @@ async function migrateAndroid(storage, saved, active) {
     }
     storage.removeItem('ums_credentials');
     storage.removeItem('ums_pending_verification');
-    if (token) {
-        // No reliable owner for academic data. Keep ID-keyed timetables.
-        storage.removeItem('ums_token');
-        storage.clearAcademicCache();
-    }
+    if (token) storage.removeItem('ums_token');
 }
 
 export async function migrateCredentials(storage) {
     const saved = storage.getJson('ums_saved_accounts');
     const active = storage.getJson('ums_credentials');
-    if (isAndroid()) return migrateAndroid(storage, Array.isArray(saved) ? saved : [], active);
+    if (isAndroid()) {
+        await migrateAndroid(storage, Array.isArray(saved) ? saved : [], active);
+        if (storage.getItem('ums_token') === 'local_session') {
+            storage.migrateGradeCache(storage.getJson('ums_credentials').username);
+        } else {
+            // Never assign unowned legacy grades to the next person who signs in.
+            storage.clearSessionAcademicCache();
+        }
+        return;
+    }
     // Remove legacy values before any async work or quota-sensitive writes.
     storage.removeItem('ums_credentials');
     storage.removeItem('ums_saved_accounts');

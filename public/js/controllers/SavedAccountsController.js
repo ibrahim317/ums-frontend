@@ -89,7 +89,9 @@ export class SavedAccountsController {
     showDeleteConfirmation(username) {
         Dialog.showConfirm(
             'تأكيد الحذف',
-            `هل أنت متأكد من رغبتك في حذف الحساب "${username}" من هذا الجهاز؟`,
+            isAndroid()
+                ? `هل تريد حذف الحساب "${username}" ودرجاته المحفوظة من هذا الجهاز؟ ستحتاج إلى الاتصال بنظام UMS لتنزيل الدرجات من جديد.`
+                : `هل أنت متأكد من رغبتك في حذف الحساب "${username}" من هذا الجهاز؟`,
             'حذف',
             'إلغاء',
             async () => {

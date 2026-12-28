@@ -494,18 +494,17 @@ export class UmsService {
         }
     }
 
-    /** Returns a lang-suffixed cache key; migrates old (no-suffix) keys as Arabic */
+    /** Scope every academic read and write to the verified account and language. */
     _cacheKey(base) {
-        this._requireVerifiedSession();
-        const lang = this.getCulture();
-        const suffixedKey = `${base}_${lang}`;
-        // Backward compat: if suffixed key doesn't exist but old unsuffixed key does, treat it as _ar
-        if (lang === 'ar' && !this.storage.getItem(suffixedKey) && this.storage.getItem(base)) {
-            const old = this.storage.getItem(base);
-            this.storage.setItem(suffixedKey, old);
-            // keep old key intact for safety
+        const username = this._requireVerifiedSession();
+        return this.storage.academicKey(username, `${base}_${this.getCulture()}`);
+    }
+
+    _checkCacheOwner(key) {
+        const username = this._requireVerifiedSession();
+        if (!this.storage.ownsAcademicKey(username, key)) {
+            throw new Error('Session ended');
         }
-        return suffixedKey;
     }
 
     async _completeOfflineLogin(username, password, reason = 'unreachable') {
@@ -696,9 +695,11 @@ export class UmsService {
     }
 
     _requireVerifiedSession() {
-        if (this.storage.getItem('ums_token') !== 'local_session' || !this.storage.getJson('ums_credentials')?.username) {
+        const username = this.storage.getJson('ums_credentials')?.username;
+        if (this.storage.getItem('ums_token') !== 'local_session' || typeof username !== 'string' || !username) {
             throw Object.assign(new Error('يلزم التحقق من حساب UMS أولاً.'), { code: 'VERIFICATION_REQUIRED' });
         }
+        return username;
     }
 
     /**
@@ -1109,6 +1110,7 @@ export class UmsService {
      * and reports whether the payload actually changed.
      */
     _updateCacheIfChanged(cacheKey, freshData, isMeaningfulFn) {
+        this._checkCacheOwner(cacheKey);
         const existing = this.storage.getJson(cacheKey);
         const hasExisting = Boolean(existing && isMeaningfulFn(existing.data));
         const hasFresh = isMeaningfulFn(freshData);
@@ -1127,10 +1129,15 @@ export class UmsService {
         const existingSerialized = hasExisting ? JSON.stringify(existing.data) : null;
         const changed = !existing || freshSerialized !== existingSerialized;
 
-        this.storage.setJson(cacheKey, {
-            data: changed ? freshData : existing.data,
-            updatedAt: nowIso
-        });
+        try {
+            this.storage.setJson(cacheKey, {
+                data: changed ? freshData : existing.data,
+                updatedAt: nowIso
+            });
+        } catch (error) {
+            // A full WebView must still display fresh results, without deleting another account's grades.
+            if (error.name !== 'QuotaExceededError') throw error;
+        }
 
         return {
             data: changed ? freshData : existing.data,
@@ -1144,6 +1151,7 @@ export class UmsService {
      * Unified fallback handler for PASSWORD_RESET_REQUIRED, INVALID_CREDENTIALS, and UMS downtime.
      */
     _handleFetchErrorWithCache(error, cacheKey, isMeaningfulFn) {
+        this._checkCacheOwner(cacheKey);
         const cached = this.storage.getJson(cacheKey);
         const hasCached = Boolean(cached && isMeaningfulFn(cached.data));
 
@@ -1331,6 +1339,7 @@ export class UmsService {
                         parsed.questionnaires = [];
                     }
                 }
+                this._checkCacheOwner(cacheKey);
                 const stale = this.storage.getJson(cacheKey);
                 if (stale && Array.isArray(stale.data?.terms) && stale.data.terms.length > 0) {
                     parsed.terms = stale.data.terms;
@@ -1399,6 +1408,7 @@ export class UmsService {
                         parsed.questionnaires = [];
                     }
                 }
+                this._checkCacheOwner(cacheKey);
                 const stale = this.storage.getJson(cacheKey);
                 if (stale && Array.isArray(stale.data?.years) && stale.data.years.length > 0) {
                     parsed.years = stale.data.years;
